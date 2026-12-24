@@ -8,6 +8,7 @@ import {
   ListMusic,
   Link2,
   QrCode,
+  Gamepad2,
 } from 'lucide-react';
 
 export default function Header({
@@ -55,6 +56,20 @@ export default function Header({
         </form>
 
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onSelectView(view === 'game' ? 'home' : 'game')}
+            title="Modo Juego"
+            className={`flex items-center gap-1.5 px-2.5 py-2.5 rounded-xl transition-colors font-bold text-xs ${
+              view === 'game'
+                ? 'bg-gradient-to-r from-rose-600 to-orange-500 text-white shadow-sm'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-rose-500 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-rose-400'
+            }`}
+          >
+            <Gamepad2 className="w-5 h-5" />
+            <span className="hidden lg:inline">Juego</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenDirectLink}

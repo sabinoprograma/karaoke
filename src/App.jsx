@@ -9,6 +9,7 @@ import {
   Link2,
   ExternalLink,
   RefreshCw,
+  Gamepad2,
 } from 'lucide-react';
 import { CATEGORIES } from './data/categories';
 import { readStorage, writeStorage } from './utils/cache';
@@ -39,6 +40,7 @@ import PlayerView from './components/PlayerView';
 import QueueDrawer from './components/QueueDrawer';
 import DirectLinkModal from './components/DirectLinkModal';
 import RoomModal from './components/RoomModal';
+import GameView from './components/GameView';
 
 function makeQueueId() {
   return `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -554,6 +556,18 @@ export default function App() {
       )}
 
       <main className="max-w-7xl mx-auto px-4 py-6 mb-24 sm:mb-10">
+        {view === 'game' && (
+          <GameView
+            videos={videos}
+            favorites={favorites}
+            history={history}
+            onBack={() => {
+              setView('home');
+              updateUrlVideoParam(null);
+            }}
+          />
+        )}
+
         {view === 'player' && currentVideo && (
           <PlayerView
             currentVideo={currentVideo}
@@ -758,6 +772,20 @@ export default function App() {
         >
           <Play className="w-5 h-5" />
           <span className="text-[10px] font-bold">Inicio</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setView('game');
+            updateUrlVideoParam(null);
+          }}
+          className={`flex flex-col items-center gap-1 ${
+            view === 'game' ? 'text-rose-500' : 'text-slate-500 dark:text-zinc-500'
+          }`}
+        >
+          <Gamepad2 className="w-5 h-5" />
+          <span className="text-[10px] font-bold">Juego</span>
         </button>
 
         <button

@@ -1,0 +1,10 @@
+name = "yt-karaoke-proxy"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://sabinoprograma.github.io,http://localhost:5173"
+
+# No pongas API keys acá. Cargalas como secreto con:
+#   npx wrangler secret put YT_API_KEYS
+# (una o varias keys separadas por coma)

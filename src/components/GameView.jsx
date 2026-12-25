@@ -18,14 +18,20 @@ import {
   Cpu,
   Flame,
   Award,
+  Users,
+  User,
+  Sparkles,
+  Loader2,
 } from 'lucide-react';
+import { CATEGORIES } from '../data/categories';
 import { readStorage, writeStorage } from '../utils/cache';
 import {
   generateFictitiousScore,
   getScoreVerdict,
   startWasmMicSession,
 } from '../utils/micScorer';
-import { isVerifiedKaraokeVideo } from '../services/youtube';
+import { isVerifiedKaraokeVideo, searchKaraokeVideos } from '../services/youtube';
+import { isFirebaseConfigured } from '../services/firebase';
 import { loadKaraokeWasmEngine } from '../wasm/engine';
 import {
   playComboUp,
@@ -45,6 +51,8 @@ const AVATAR_COLORS = [
   'from-amber-400 to-orange-600',
   'from-pink-500 to-rose-600',
 ];
+
+const DUOS_CATEGORY = CATEGORIES.find((c) => c.id === 'duos') || CATEGORIES[0];
 
 let ytApiPromise = null;
 
@@ -78,6 +86,114 @@ function dedupeVideos(list) {
   });
 }
 
+function shuffleArray(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function pickRandomPair(players, excludePairKey = '') {
+  if (players.length < 2) return players.slice(0, 1);
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const shuffled = shuffleArray(players);
+    const pair = [shuffled[0], shuffled[1]];
+    const key = [...pair].sort().join('||');
+    if (key !== excludePairKey || players.length === 2) return pair;
+  }
+  return [players[0], players[1]];
+}
+
+function buildTurnSchedule(players, rounds, playMode) {
+  const schedule = [];
+  if (players.length === 0) return schedule;
+
+  if (playMode === 'solo' || players.length < 2) {
+    for (let r = 1; r <= rounds; r += 1) {
+      const order = r === 1 ? players : shuffleArray(players);
+      order.forEach((p) => schedule.push({ singers: [p], round: r, isDuo: false }));
+    }
+    return schedule;
+  }
+
+  if (playMode === 'duos') {
+    // Cada ronda tiene tantos turnos de dúo como ceil(jugadores / 2), rotando para que canten parejo
+    const turnsPerRound = Math.max(1, Math.ceil(players.length / 2));
+    let lastPairKey = '';
+    for (let r = 1; r <= rounds; r += 1) {
+      let bag = shuffleArray(players);
+      for (let t = 0; t < turnsPerRound; t += 1) {
+        if (bag.length < 2) {
+          const leftover = bag[0];
+          const others = shuffleArray(players.filter((p) => p !== leftover));
+          const pair = leftover ? [leftover, others[0]] : [others[0], others[1]];
+          bag = [];
+          lastPairKey = [...pair].sort().join('||');
+          schedule.push({ singers: pair, round: r, isDuo: true });
+        } else {
+          const first = bag.shift();
+          let secondIdx = 0;
+          if (bag.length > 1) {
+            const altIdx = bag.findIndex(
+              (cand) => [first, cand].sort().join('||') !== lastPairKey
+            );
+            if (altIdx !== -1) secondIdx = altIdx;
+          }
+          const [second] = bag.splice(secondIdx, 1);
+          const pair = [first, second];
+          lastPairKey = [...pair].sort().join('||');
+          schedule.push({ singers: pair, round: r, isDuo: true });
+        }
+      }
+    }
+    return schedule;
+  }
+
+  // Modo 'mixed' (Sorpresa): mezcla turnos individuales y dúos aleatorios
+  let lastPairKey = '';
+  for (let r = 1; r <= rounds; r += 1) {
+    const order = shuffleArray(players);
+    order.forEach((p) => {
+      const makeDuo = Math.random() < 0.5;
+      if (makeDuo) {
+        const others = players.filter((other) => other !== p);
+        const partner = others[Math.floor(Math.random() * others.length)];
+        const pair = [p, partner];
+        lastPairKey = [...pair].sort().join('||');
+        schedule.push({ singers: pair, round: r, isDuo: true });
+      } else {
+        schedule.push({ singers: [p], round: r, isDuo: false });
+      }
+    });
+  }
+  void lastPairKey;
+  return schedule;
+}
+
+function makeRandomSpinConfig(nextId) {
+  // Duración bien impredecible: a veces rápida (2.1s), a veces eterna con suspenso (5.4s)
+  const durationSec = Number((2.1 + Math.random() * 3.3).toFixed(2));
+  // Recorrido variable entre 20 y 46 cartas
+  const winIndex = 20 + Math.floor(Math.random() * 27);
+  // 60% de las veces frena bien cerca de un borde (efecto "casi cae en la otra!")
+  let jitterRatio;
+  if (Math.random() < 0.6) {
+    const sign = Math.random() < 0.5 ? -1 : 1;
+    jitterRatio = sign * (0.58 + Math.random() * 0.36);
+  } else {
+    jitterRatio = (Math.random() - 0.5) * 1.1;
+  }
+  return { id: nextId, durationSec, winIndex, jitterRatio };
+}
+
+function formatSingersLabel(singers) {
+  if (!singers || singers.length === 0) return '';
+  if (singers.length === 1) return singers[0];
+  return `${singers[0]} & ${singers[1]}`;
+}
+
 export default function GameView({ videos, favorites, history, queue = [], onBack }) {
   const [engine, setEngine] = useState(null);
   const [sfxMuted, setSfxMuted] = useState(() => readStorage('gameSfxMuted', false));
@@ -86,18 +202,25 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const [players, setPlayers] = useState(() => readStorage('gamePlayers', ['Jugador 1', 'Jugador 2']));
   const [newPlayer, setNewPlayer] = useState('');
   const [rounds, setRounds] = useState(2);
+  const [playMode, setPlayMode] = useState('solo'); // solo | duos | mixed
   const [poolSource, setPoolSource] = useState(() => (queue.length >= 2 ? 'queue' : 'mix'));
   const [useMic, setUseMic] = useState(true);
 
+  const [duosVideos, setDuosVideos] = useState([]);
+  const [loadingDuos, setLoadingDuos] = useState(false);
+  const [duosError, setDuosError] = useState('');
+
+  const [turnSchedule, setTurnSchedule] = useState([]);
   const [turnIndex, setTurnIndex] = useState(0);
   const [scores, setScores] = useState({});
+  const [performances, setPerformances] = useState([]);
   const [usedVideoIds, setUsedVideoIds] = useState([]);
 
-  const [spinId, setSpinId] = useState(0);
+  const [spinConfig, setSpinConfig] = useState({ id: 0, durationSec: 3.2, winIndex: 28, jitterRatio: 0 });
   const [spinning, setSpinning] = useState(false);
   const [selectedSong, setSelectedSong] = useState(null);
 
-  const [micStatus, setMicStatus] = useState('idle'); // idle | active | denied | off
+  const [micStatus, setMicStatus] = useState('idle');
   const [liveMetrics, setLiveMetrics] = useState(null);
   const [lastResult, setLastResult] = useState(null);
   const [displayScore, setDisplayScore] = useState(0);
@@ -111,7 +234,6 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const finishTurnRef = useRef(null);
   const lastUiMetricAtRef = useRef(0);
 
-  // Cargar motor Rust WebAssembly al entrar al Modo Juego
   useEffect(() => {
     let active = true;
     loadKaraokeWasmEngine().then((eng) => {
@@ -130,9 +252,37 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     writeStorage('gameSfxMuted', sfxMuted);
   }, [sfxMuted]);
 
+  const loadDuosCatalog = useCallback(async () => {
+    if (duosVideos.length > 0 || loadingDuos) return;
+    setLoadingDuos(true);
+    setDuosError('');
+    try {
+      const res = await searchKaraokeVideos({
+        query: DUOS_CATEGORY.query,
+        genreLabel: DUOS_CATEGORY.name,
+        isCategory: true,
+        useSharedCache: isFirebaseConfigured,
+      });
+      setDuosVideos(res.videos || []);
+    } catch (err) {
+      setDuosError(err.message || 'No se pudieron cargar temas de dúos.');
+    } finally {
+      setLoadingDuos(false);
+    }
+  }, [duosVideos.length, loadingDuos]);
+
+  const handlePoolSourceChange = (nextSource) => {
+    setPoolSource(nextSource);
+    if (nextSource === 'duos') {
+      loadDuosCatalog();
+    }
+  };
+
   const songPool = useMemo(() => {
     const raw =
-      poolSource === 'queue'
+      poolSource === 'duos'
+        ? dedupeVideos(duosVideos)
+        : poolSource === 'queue'
         ? dedupeVideos(queue)
         : poolSource === 'current'
         ? dedupeVideos(videos)
@@ -140,27 +290,45 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         ? dedupeVideos(favorites)
         : poolSource === 'history'
         ? dedupeVideos(history)
-        : dedupeVideos([...queue, ...videos, ...favorites, ...history]);
+        : dedupeVideos([...queue, ...duosVideos, ...videos, ...favorites, ...history]);
 
     if (poolSource === 'queue') return raw;
     const verified = raw.filter(isVerifiedKaraokeVideo);
     return verified.length > 0 ? verified : raw;
-  }, [poolSource, queue, videos, favorites, history]);
+  }, [poolSource, duosVideos, queue, videos, favorites, history]);
 
-  const totalTurns = players.length * rounds;
-  const currentPlayer = players[turnIndex % Math.max(players.length, 1)] || '';
-  const currentRound = Math.floor(turnIndex / Math.max(players.length, 1)) + 1;
+  const currentTurn = useMemo(
+    () =>
+      turnSchedule[turnIndex] || {
+        singers: players.slice(0, 1),
+        round: 1,
+        isDuo: false,
+      },
+    [turnSchedule, turnIndex, players]
+  );
+  const totalTurns = turnSchedule.length || players.length * rounds;
+  const currentSingers = currentTurn.singers;
+  const currentSingersLabel = formatSingersLabel(currentSingers);
+  const currentRound = currentTurn.round;
+
+  const playerColorMap = useMemo(() => {
+    const map = {};
+    players.forEach((p, idx) => {
+      map[p] = AVATAR_COLORS[idx % AVATAR_COLORS.length];
+    });
+    return map;
+  }, [players]);
 
   const ranking = useMemo(() => {
     return players
       .map((name, originalIdx) => {
-        const entry = scores[name] || { total: 0, turns: [] };
+        const entry = scores[name] || { total: 0, turns: 0 };
         return {
           name,
           color: AVATAR_COLORS[originalIdx % AVATAR_COLORS.length],
           total: entry.total,
           turns: entry.turns,
-          avg: entry.turns.length ? Math.round(entry.total / entry.turns.length) : 0,
+          avg: entry.turns ? Math.round(entry.total / entry.turns) : 0,
         };
       })
       .sort((a, b) => b.total - a.total);
@@ -168,15 +336,11 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
 
   const bestPerformance = useMemo(() => {
     let best = null;
-    Object.entries(scores).forEach(([playerName, data]) => {
-      (data.turns || []).forEach((turn) => {
-        if (!best || turn.score > best.score) {
-          best = { player: playerName, song: turn.song, score: turn.score };
-        }
-      });
+    performances.forEach((perf) => {
+      if (!best || perf.score > best.score) best = perf;
     });
     return best;
-  }, [scores]);
+  }, [performances]);
 
   const pickRandomSong = useCallback(
     (excludeIds) => {
@@ -194,7 +358,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       if (!winner) return;
       setSelectedSong(winner);
       setSpinning(true);
-      setSpinId((prev) => prev + 1);
+      setSpinConfig((prev) => makeRandomSpinConfig(prev.id + 1));
     },
     [pickRandomSong]
   );
@@ -217,17 +381,32 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
 
   const startNewGame = () => {
     if (players.length === 0 || songPool.length === 0) return;
+    if (playMode === 'duos' && players.length < 2) return;
+
     engine?.clearParticles?.();
+    const schedule = buildTurnSchedule(players, rounds, playMode);
     const initScores = {};
     players.forEach((p) => {
-      initScores[p] = { total: 0, turns: [] };
+      initScores[p] = { total: 0, turns: 0 };
     });
+
+    setTurnSchedule(schedule);
     setScores(initScores);
+    setPerformances([]);
     setTurnIndex(0);
     setUsedVideoIds([]);
     setLastResult(null);
     setPhase('roulette');
     triggerSpin([]);
+  };
+
+  const handleReshufflePair = () => {
+    if (players.length < 2 || !currentTurn.isDuo) return;
+    const prevKey = [...currentSingers].sort().join('||');
+    const newPair = pickRandomPair(players, prevKey);
+    setTurnSchedule((prev) =>
+      prev.map((t, idx) => (idx === turnIndex ? { ...t, singers: newPair } : t))
+    );
   };
 
   const stopMicAndPlayer = useCallback(() => {
@@ -246,35 +425,47 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const finishCurrentTurn = useCallback(() => {
     const micScore = stopMicAndPlayer();
     const finalScore = micScore || generateFictitiousScore();
+    const singers = currentTurn.singers;
+    const label = formatSingersLabel(singers);
+    const perfId = Date.now();
 
     setLastResult({
-      player: currentPlayer,
+      id: perfId,
+      singers,
+      label,
+      isDuo: currentTurn.isDuo,
       song: selectedSong,
       ...finalScore,
     });
 
+    setPerformances((prev) => [
+      ...prev,
+      { id: perfId, label, song: selectedSong, score: finalScore.total },
+    ]);
+
     setScores((prev) => {
-      const current = prev[currentPlayer] || { total: 0, turns: [] };
-      return {
-        ...prev,
-        [currentPlayer]: {
-          total: current.total + finalScore.total,
-          turns: [...current.turns, { song: selectedSong, score: finalScore.total }],
-        },
-      };
+      const next = { ...prev };
+      singers.forEach((name) => {
+        const entry = next[name] || { total: 0, turns: 0 };
+        next[name] = {
+          total: entry.total + finalScore.total,
+          turns: entry.turns + 1,
+        };
+      });
+      return next;
     });
 
     setDisplayScore(0);
     setScoreRevealed(false);
     setPhase('scoring');
     playDrumroll(850, sfxMuted);
-  }, [currentPlayer, selectedSong, sfxMuted, stopMicAndPlayer]);
+  }, [currentTurn, selectedSong, sfxMuted, stopMicAndPlayer]);
 
   useEffect(() => {
     finishTurnRef.current = finishCurrentTurn;
   }, [finishCurrentTurn]);
 
-  // Revelación dramática del puntaje (redoblante -> número -> fanfarria + confeti WASM)
+  // Revelación dramática del puntaje
   useEffect(() => {
     if (phase !== 'scoring' || !lastResult) return undefined;
     const target = lastResult.total;
@@ -391,21 +582,19 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       setBurstEvent({ id: Date.now(), kind: 'starburst' });
     }
 
+    setPerformances((prev) =>
+      prev.map((p) => (p.id === lastResult.id ? { ...p, score: clamped } : p))
+    );
+
     setScores((prev) => {
-      const entry = prev[lastResult.player];
-      if (!entry) return prev;
-      const updatedTurns = [...entry.turns];
-      if (updatedTurns.length > 0) {
-        const lastIdx = updatedTurns.length - 1;
-        updatedTurns[lastIdx] = { ...updatedTurns[lastIdx], score: clamped };
-      }
-      return {
-        ...prev,
-        [lastResult.player]: {
-          total: entry.total + realDelta,
-          turns: updatedTurns,
-        },
-      };
+      const next = { ...prev };
+      (lastResult.singers || []).forEach((name) => {
+        const entry = next[name];
+        if (entry) {
+          next[name] = { ...entry, total: entry.total + realDelta };
+        }
+      });
+      return next;
     });
   };
 
@@ -441,7 +630,11 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const verdict = lastResult ? getScoreVerdict(lastResult.total) : null;
   const maxLeaderboardScore = Math.max(1, ...ranking.map((r) => r.total));
 
-  // Orden visual del podio: 2.º izquierda, 1.º centro, 3.º derecha
+  const previewTurnsCount =
+    playMode === 'duos' && players.length >= 2
+      ? Math.max(1, Math.ceil(players.length / 2)) * rounds
+      : players.length * rounds;
+
   const podiumOrder = [
     ranking[1] ? { ...ranking[1], place: 2, height: 'h-28', medal: '🥈' } : null,
     ranking[0] ? { ...ranking[0], place: 1, height: 'h-40', medal: '🥇' } : null,
@@ -504,7 +697,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               ¡Show de Karaoke Arcade!
             </h1>
             <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
-              Ruleta con física en WebAssembly, detector real de notas musicales, combos en llamas, SFX y podio con confeti. 0 cuota extra.
+              Ruleta impredecible en WebAssembly, modo Individual o Parejas (2 mics), detector de notas musicales y podio con confeti.
             </p>
           </div>
 
@@ -557,11 +750,61 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           </div>
 
+          {/* Modalidad: Individual / Parejas 2 mics / Sorpresa */}
+          <div className="space-y-2">
+            <p className="text-[11px] font-black uppercase tracking-widest text-slate-500 dark:text-zinc-400">
+              Modalidad de micrófonos
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {[
+                {
+                  id: 'solo',
+                  label: 'Individual',
+                  desc: '1 cantante por turno',
+                  icon: User,
+                },
+                {
+                  id: 'duos',
+                  label: 'Parejas (2 mics)',
+                  desc: 'Sortea 2 personas por tema',
+                  icon: Users,
+                },
+                {
+                  id: 'mixed',
+                  label: 'Sorpresa',
+                  desc: 'Mezcla solos y parejas random',
+                  icon: Sparkles,
+                },
+              ].map((opt) => {
+                const Icon = opt.icon;
+                const active = playMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPlayMode(opt.id)}
+                    className={`p-3.5 rounded-2xl border text-left transition-all ${
+                      active
+                        ? 'bg-rose-500/10 border-rose-500 text-rose-600 dark:text-rose-400 shadow-sm'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300 dark:bg-zinc-900/60 dark:border-zinc-800 dark:text-zinc-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-black text-sm">
+                      <Icon className="w-4 h-4" />
+                      {opt.label}
+                    </div>
+                    <p className="text-[11px] opacity-75 mt-0.5">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Opciones */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="p-4 rounded-2xl border bg-slate-50 border-slate-200 dark:bg-zinc-900/60 dark:border-zinc-800 space-y-2">
               <p className="text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400">
-                Rondas por persona
+                Rondas
               </p>
               <div className="flex gap-2">
                 {[1, 2, 3].map((r) => (
@@ -582,16 +825,20 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
 
             <div className="p-4 rounded-2xl border bg-slate-50 border-slate-200 dark:bg-zinc-900/60 dark:border-zinc-800 space-y-2">
-              <p className="text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400">
-                De dónde salen temas
+              <p className="text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400 flex items-center justify-between">
+                <span>Temas</span>
+                {loadingDuos && <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-500" />}
               </p>
               <select
                 value={poolSource}
-                onChange={(e) => setPoolSource(e.target.value)}
+                onChange={(e) => handlePoolSourceChange(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl text-xs font-bold border bg-white border-slate-200 text-slate-800 dark:bg-zinc-950 dark:border-zinc-800 dark:text-zinc-100"
               >
                 <option value="mix">
-                  Mix (todos · {dedupeVideos([...queue, ...videos, ...favorites, ...history]).length})
+                  Mix (todos · {dedupeVideos([...queue, ...duosVideos, ...videos, ...favorites, ...history]).length})
+                </option>
+                <option value="duos">
+                  Solo Dúos / 2 voces {duosVideos.length > 0 ? `(${duosVideos.length})` : '(cargar)'}
                 </option>
                 <option value="queue">Cola actual ({dedupeVideos(queue).length})</option>
                 <option value="current">En pantalla ({dedupeVideos(videos).length})</option>
@@ -619,7 +866,19 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           </div>
 
-          {songPool.length === 0 && (
+          {duosError && (
+            <p className="text-xs font-semibold text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-xl px-4 py-2.5">
+              {duosError}
+            </p>
+          )}
+
+          {playMode === 'duos' && players.length < 2 && (
+            <p className="text-xs font-semibold text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-xl px-4 py-2.5">
+              Para jugar en Parejas necesitás al menos 2 jugadores en la lista.
+            </p>
+          )}
+
+          {songPool.length === 0 && !loadingDuos && (
             <p className="text-xs font-semibold text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-xl px-4 py-3">
               No hay canciones cargadas en esa fuente todavía. Volvé al inicio para cargar una categoría o cambiá la fuente.
             </p>
@@ -627,11 +886,17 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
 
           <button
             type="button"
-            disabled={players.length === 0 || songPool.length === 0 || !engine}
+            disabled={
+              players.length === 0 ||
+              (playMode === 'duos' && players.length < 2) ||
+              songPool.length === 0 ||
+              loadingDuos ||
+              !engine
+            }
             onClick={startNewGame}
             className="w-full py-4 rounded-2xl font-black text-base tracking-wide bg-gradient-to-r from-rose-600 via-orange-500 to-amber-500 text-white shadow-lg shadow-rose-500/30 hover:opacity-95 disabled:opacity-40 transition-all cursor-pointer"
           >
-            ¡QUE ARRANQUE EL SHOW! ({players.length * rounds} turnos)
+            ¡QUE ARRANQUE EL SHOW! ({previewTurnsCount} turnos)
           </button>
         </div>
       )}
@@ -639,20 +904,48 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       {/* FASE 2: RULETA ARCADE WASM */}
       {phase === 'roulette' && (
         <div className="rounded-3xl border bg-white border-slate-200 dark:bg-zinc-950 dark:border-zinc-800 p-6 sm:p-8 shadow-xl text-center space-y-6">
-          <div className="space-y-1">
-            <span className="text-xs font-black uppercase tracking-widest text-rose-500">
-              Ronda {currentRound} de {rounds} · Turno {turnIndex + 1}/{totalTurns}
-            </span>
-            <h2 className="text-3xl sm:text-4xl font-black tracking-tight">
-              ¡Al escenario, {currentPlayer}!
-            </h2>
+          <div className="space-y-2">
+            <div className="flex items-center justify-center gap-2">
+              <span className="text-xs font-black uppercase tracking-widest text-rose-500">
+                Ronda {currentRound} de {rounds} · Turno {turnIndex + 1}/{totalTurns}
+              </span>
+              {currentTurn.isDuo && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-400 border border-fuchsia-500/30">
+                  <Users className="w-3 h-3" />
+                  Dúo · 2 Mics
+                </span>
+              )}
+            </div>
+
+            {currentTurn.isDuo ? (
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                {currentSingers.map((name, idx) => (
+                  <div key={name} className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-2 px-4 py-1.5 rounded-2xl bg-gradient-to-r ${
+                        playerColorMap[name] || AVATAR_COLORS[idx]
+                      } text-white font-black text-xl sm:text-2xl shadow-md`}
+                    >
+                      {name}
+                    </span>
+                    {idx === 0 && (
+                      <span className="text-xl font-black text-slate-400 dark:text-zinc-500">&amp;</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <h2 className="text-3xl sm:text-4xl font-black tracking-tight">
+                ¡Al escenario, {currentSingersLabel}!
+              </h2>
+            )}
           </div>
 
           <GameRoulette
             engine={engine}
             songPool={songPool}
             winnerSong={selectedSong}
-            spinId={spinId}
+            spinConfig={spinConfig}
             muted={sfxMuted}
             onSpinEnd={handleRouletteEnd}
           />
@@ -669,6 +962,18 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
           )}
 
           <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+            {currentTurn.isDuo && players.length > 2 && (
+              <button
+                type="button"
+                disabled={spinning}
+                onClick={handleReshufflePair}
+                className="flex items-center gap-2 px-4 py-3 rounded-xl font-bold text-sm border border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-400 hover:bg-fuchsia-500/20 disabled:opacity-40"
+              >
+                <Users className="w-4 h-4" />
+                Otra pareja
+              </button>
+            )}
+
             <button
               type="button"
               disabled={spinning}
@@ -699,10 +1004,10 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border bg-white border-slate-200 dark:bg-zinc-900 dark:border-zinc-800">
             <div>
-              <span className="text-[11px] font-black uppercase tracking-widest text-rose-500">
-                Ronda {currentRound}/{rounds} · Al micrófono
+              <span className="text-[11px] font-black uppercase tracking-widest text-rose-500 flex items-center gap-1.5">
+                Ronda {currentRound}/{rounds} · {currentTurn.isDuo ? 'Dúo (2 Mics)' : 'Al micrófono'}
               </span>
-              <h2 className="text-xl font-black">{currentPlayer}</h2>
+              <h2 className="text-xl font-black">{currentSingersLabel}</h2>
             </div>
 
             <div className="flex items-center gap-2">
@@ -732,7 +1037,6 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             <div ref={playerContainerRef} className="w-full h-full" />
           </div>
 
-          {/* Visualizador 60 FPS impulsado por Rust WASM */}
           <GameStageCanvas
             engine={engine}
             micSessionRef={micSessionRef}
@@ -751,8 +1055,9 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               {lastResult.usedMic
                 ? 'Análisis vocal en vivo (WASM YIN DSP)'
                 : 'Puntaje del jurado'}
+              {lastResult.isDuo ? ' · Puntos para ambos' : ''}
             </span>
-            <h2 className="text-2xl font-black mt-1">{lastResult.player}</h2>
+            <h2 className="text-2xl font-black mt-1">{lastResult.label}</h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 line-clamp-1">
               {lastResult.song?.title}
             </p>
@@ -826,7 +1131,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </button>
           </div>
 
-          {/* Ranking parcial con barras animadas */}
+          {/* Ranking parcial */}
           <div className="max-w-md mx-auto text-left space-y-2.5 pt-3 border-t border-slate-200 dark:border-zinc-800">
             <p className="text-[11px] font-black uppercase tracking-widest text-slate-500 dark:text-zinc-400">
               Tabla parcial
@@ -870,7 +1175,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         </div>
       )}
 
-      {/* FASE 5: PODIO 3 ESCALONES + CONFETI CONTINUO WASM */}
+      {/* FASE 5: PODIO FINAL */}
       {phase === 'podium' && (
         <div className="rounded-3xl border bg-white border-slate-200 dark:bg-zinc-950 dark:border-zinc-800 p-6 sm:p-8 shadow-xl space-y-6 text-center">
           <div>
@@ -883,7 +1188,6 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </h2>
           </div>
 
-          {/* Podio escalonado visual */}
           <div className="flex items-end justify-center gap-3 sm:gap-5 pt-6 max-w-md mx-auto">
             {podiumOrder.map((p) => (
               <div key={p.name} className="flex-1 flex flex-col items-center">
@@ -911,13 +1215,12 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
                   Mejor interpretación ({bestPerformance.score} pts)
                 </p>
                 <p className="text-xs font-black truncate">
-                  {bestPerformance.player} · {bestPerformance.song?.title}
+                  {bestPerformance.label} · {bestPerformance.song?.title}
                 </p>
               </div>
             </div>
           )}
 
-          {/* Tabla completa si hay más de 3 */}
           {ranking.length > 3 && (
             <div className="max-w-md mx-auto space-y-2 text-left">
               {ranking.slice(3).map((row, idx) => (

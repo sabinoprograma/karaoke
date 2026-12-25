@@ -5,14 +5,13 @@ import { playRouletteTick, playLockIn } from '../utils/sfx';
 const CARD_WIDTH = 220;
 const CARD_GAP = 14;
 const ITEM_STRIDE = CARD_WIDTH + CARD_GAP;
-const REEL_LENGTH = 36;
-const WIN_INDEX = 27;
+const REEL_LENGTH = 56;
 
-function buildReelItems(pool, winner, seed) {
+function buildReelItems(pool, winner, winIndex, seed) {
   const items = [];
   let state = (seed * 2654435761) >>> 0 || 1337;
   for (let i = 0; i < REEL_LENGTH; i += 1) {
-    if (i === WIN_INDEX) {
+    if (i === winIndex) {
       items.push(winner);
     } else {
       state ^= state << 13;
@@ -25,13 +24,15 @@ function buildReelItems(pool, winner, seed) {
 }
 
 /**
- * Carrusel / ruleta arcade estilo CS:GO con cinemática ejecutada en Rust WebAssembly.
+ * Carrusel / ruleta arcade estilo CS:GO con cinemática en Rust WebAssembly.
+ * Cada tirada tiene duración aleatoria (2.1s a 5.4s), recorrido variable y
+ * frenada impredecible cerca de los bordes para máximo suspenso.
  */
 export default function GameRoulette({
   engine,
   songPool,
   winnerSong,
-  spinId,
+  spinConfig,
   muted,
   onSpinEnd,
 }) {
@@ -40,14 +41,19 @@ export default function GameRoulette({
   const onSpinEndRef = useRef(onSpinEnd);
   const [lockedSpinId, setLockedSpinId] = useState(null);
 
+  const spinId = spinConfig?.id || 0;
+  const winIndex = spinConfig?.winIndex ?? 28;
+  const durationSec = spinConfig?.durationSec ?? 3.4;
+  const jitterRatio = spinConfig?.jitterRatio ?? 0;
+
   useEffect(() => {
     onSpinEndRef.current = onSpinEnd;
   }, [onSpinEnd]);
 
   const reelItems = useMemo(() => {
     if (!winnerSong || songPool.length === 0) return [];
-    return buildReelItems(songPool, winnerSong, spinId + 1);
-  }, [songPool, winnerSong, spinId]);
+    return buildReelItems(songPool, winnerSong, winIndex, spinId + 1);
+  }, [songPool, winnerSong, winIndex, spinId]);
 
   const locked = lockedSpinId === spinId;
 
@@ -56,10 +62,11 @@ export default function GameRoulette({
 
     const viewportWidth = viewportRef.current?.clientWidth || 720;
     const centerOffset = viewportWidth / 2 - CARD_WIDTH / 2;
-    const jitter = (((spinId * 97) % 100) / 100 - 0.5) * (CARD_WIDTH * 0.42);
-    const targetScroll = WIN_INDEX * ITEM_STRIDE - centerOffset + jitter;
+    // Puede frenar justo en el borde (suspenso CS:GO!) o centrado
+    const jitterPx = jitterRatio * (CARD_WIDTH * 0.46);
+    const targetScroll = winIndex * ITEM_STRIDE - centerOffset + jitterPx;
 
-    engine.rouletteStart(0, targetScroll, ITEM_STRIDE, 3.25);
+    engine.rouletteStart(0, targetScroll, ITEM_STRIDE, durationSec);
 
     let rafId = 0;
     let lastTime = performance.now();
@@ -95,7 +102,7 @@ export default function GameRoulette({
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [engine, winnerSong, reelItems, spinId, muted]);
+  }, [engine, winnerSong, reelItems, spinId, winIndex, durationSec, jitterRatio, muted]);
 
   return (
     <div className="relative w-full overflow-hidden rounded-3xl border border-zinc-800 bg-slate-950 py-5 shadow-2xl">
@@ -118,7 +125,7 @@ export default function GameRoulette({
           style={{ gap: `${CARD_GAP}px` }}
         >
           {reelItems.map((song, idx) => {
-            const isWinner = locked && idx === WIN_INDEX;
+            const isWinner = locked && idx === winIndex;
             return (
               <div
                 key={`${song.videoId}-${idx}`}

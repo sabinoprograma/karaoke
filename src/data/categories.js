@@ -7,6 +7,13 @@ export const CATEGORIES = [
     isCategory: true,
   },
   {
+    id: 'duos',
+    name: 'Dúos / Parejas',
+    icon: 'users',
+    query: '"karaoke" dueto (pimpinela | miranda | sin bandera | jesse joy | camilo evaluna | ha ash | luck ra ke personajes)',
+    isCategory: true,
+  },
+  {
     id: 'rock',
     name: 'Rock Nacional',
     icon: 'music',

@@ -1,7 +1,8 @@
-import { Star, Music, Disc, Mic2, History as HistoryIcon, Heart } from 'lucide-react';
+import { Star, Music, Disc, Mic2, History as HistoryIcon, Heart, Users } from 'lucide-react';
 
 const ICONS = {
   star: Star,
+  users: Users,
   music: Music,
   disc: Disc,
   mic: Mic2,

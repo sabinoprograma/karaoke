@@ -197,6 +197,40 @@ export function playScoreReveal(score, muted = false) {
   }
 }
 
+export function playCountdownBeep(step = 3, muted = false) {
+  if (muted) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+  if (step > 0) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(step === 1 ? 660 : 520, now);
+    gain.gain.setValueAtTime(0.11, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.18);
+  } else {
+    // ¡A CANTAR! acorde brillante
+    [523.25, 659.25, 1046.5].forEach((f, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now + i * 0.03);
+      gain.gain.setValueAtTime(0.1, now + i * 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.03 + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.03);
+      osc.stop(now + i * 0.03 + 0.38);
+    });
+  }
+}
+
 export function playPodiumFanfare(muted = false) {
   if (muted) return;
   const ctx = getAudioContext();

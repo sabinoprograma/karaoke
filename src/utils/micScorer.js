@@ -38,20 +38,149 @@ export function generateFictitiousScore() {
   };
 }
 
-export async function startWasmMicSession(engine, onMetrics, onDisconnected) {
+export const DEFAULT_NOISE_FLOOR = 0.032;
+
+const RAW_MIC_CONSTRAINTS = {
+  audio: {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  },
+};
+
+/**
+ * Mide el ruido ambiente durante ~2.5s para calibrar el umbral de voz del mic.
+ */
+export async function calibrateAmbientNoise(durationMs = 2500, onProgress) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Tu navegador no soporta acceso al micrófono.');
+  }
+  const stream = await navigator.mediaDevices.getUserMedia(RAW_MIC_CONSTRAINTS);
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+
+  const source = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+
+  const buf = new Float32Array(1024);
+  const samples = [];
+  const start = performance.now();
+
+  return new Promise((resolve) => {
+    const timer = window.setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i += 1) sumSq += buf[i] * buf[i];
+      const rms = Math.sqrt(sumSq / buf.length);
+      samples.push(rms);
+
+      const elapsed = performance.now() - start;
+      onProgress?.(Math.min(1, elapsed / durationMs), Math.min(100, Math.round(rms * 380)));
+
+      if (elapsed >= durationMs) {
+        window.clearInterval(timer);
+        stream.getTracks().forEach((t) => t.stop());
+        audioCtx.close().catch(() => {});
+
+        const sorted = [...samples].sort((a, b) => a - b);
+        const p85 = sorted[Math.floor(sorted.length * 0.85)] || 0.015;
+        // Umbral justo por encima del ruido ambiente (clamped seguro)
+        const floor = Math.min(0.14, Math.max(0.022, Number((p85 * 1.45 + 0.012).toFixed(4))));
+        resolve(floor);
+      }
+    }, 65);
+  });
+}
+
+/**
+ * Aplausómetro del público: mide gritos/aplausos durante ~4.5s y devuelve bonus (0..15 pts).
+ */
+export async function startApplauseMeter({ durationMs = 4500, noiseFloor = DEFAULT_NOISE_FLOOR, onTick, onFinish }) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Sin acceso al micrófono.');
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia(RAW_MIC_CONSTRAINTS);
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+
+  const source = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+
+  const buf = new Float32Array(1024);
+  const start = performance.now();
+  let stopped = false;
+  let peakLevel = 0;
+  let levelSum = 0;
+  let ticks = 0;
+
+  const computeBonus = () => {
+    const avg = ticks > 0 ? levelSum / ticks : 0;
+    const score = avg * 0.55 + peakLevel * 0.45;
+    return Math.min(15, Math.max(0, Math.round((score / 82) * 15)));
+  };
+
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    window.clearInterval(timer);
+    stream.getTracks().forEach((t) => t.stop());
+    audioCtx.close().catch(() => {});
+  };
+
+  const timer = window.setInterval(() => {
+    if (stopped) return;
+    analyser.getFloatTimeDomainData(buf);
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i += 1) sumSq += buf[i] * buf[i];
+    const rms = Math.sqrt(sumSq / buf.length);
+    const excess = Math.max(0, rms - noiseFloor * 0.75);
+    const level = Math.min(100, Math.round(excess * 520));
+
+    ticks += 1;
+    levelSum += level;
+    if (level > peakLevel) peakLevel = level;
+
+    const elapsed = performance.now() - start;
+    const progress = Math.min(1, elapsed / durationMs);
+    const currentBonus = computeBonus();
+
+    onTick?.({ level, progress, currentBonus });
+
+    if (elapsed >= durationMs) {
+      cleanup();
+      onFinish?.(currentBonus);
+    }
+  }, 60);
+
+  return {
+    stopEarly: () => {
+      const b = computeBonus();
+      cleanup();
+      return b;
+    },
+  };
+}
+
+export async function startWasmMicSession(
+  engine,
+  onMetrics,
+  onDisconnected,
+  noiseFloor = DEFAULT_NOISE_FLOOR
+) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('Tu navegador no soporta acceso al micrófono.');
   }
 
   // echoCancellation/noiseSuppression en false evita que Chrome en Windows active
   // el modo Comunicación/Hands-Free que congela la reproducción de YouTube.
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-    },
-  });
+  const stream = await navigator.mediaDevices.getUserMedia(RAW_MIC_CONSTRAINTS);
 
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const audioCtx = new AudioCtx();
@@ -124,8 +253,8 @@ export async function startWasmMicSession(engine, onMetrics, onDisconnected) {
 
     totalFrames += 1;
 
-    // Umbral exigente para que el ruido ambiente o susurros no sumen gratis
-    const isVoice = rms > 0.032;
+    // Umbral calibrado para que el ruido ambiente o susurros no sumen gratis
+    const isVoice = rms > noiseFloor;
     if (isVoice) {
       activeFrames += 1;
       activeRmsSum += rms;

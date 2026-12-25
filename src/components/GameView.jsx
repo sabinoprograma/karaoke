@@ -12,6 +12,7 @@ import {
   RotateCcw,
   CheckCircle2,
   Maximize2,
+  Minimize2,
   Flag,
   Volume2,
   VolumeX,
@@ -24,8 +25,13 @@ import {
   Loader2,
   Search,
   Video,
+  Dices,
+  Download,
+  SlidersHorizontal,
+  FastForward,
 } from 'lucide-react';
 import { CATEGORIES, DUOS_QUERIES } from '../data/categories';
+import { computePodiumAwards, pickRandomChallenge } from '../data/challenges';
 import { readStorage, writeStorage } from '../utils/cache';
 import {
   extractYouTubeVideoId,
@@ -33,8 +39,11 @@ import {
   fetchVideoMetadataOEmbed,
 } from '../utils/youtubeUrl';
 import {
+  calibrateAmbientNoise,
+  DEFAULT_NOISE_FLOOR,
   generateFictitiousScore,
   getScoreVerdict,
+  startApplauseMeter,
   startWasmMicSession,
 } from '../utils/micScorer';
 import { isVerifiedKaraokeVideo, searchKaraokeVideos } from '../services/youtube';
@@ -42,10 +51,12 @@ import { isFirebaseConfigured } from '../services/firebase';
 import { loadKaraokeWasmEngine } from '../wasm/engine';
 import {
   playComboUp,
+  playCountdownBeep,
   playDrumroll,
   playPodiumFanfare,
   playScoreReveal,
 } from '../utils/sfx';
+import { downloadPodiumCard } from '../utils/podiumCard';
 import ConfettiCanvas from './ConfettiCanvas';
 import GameRoulette from './GameRoulette';
 import GameStageCanvas from './GameStageCanvas';
@@ -126,7 +137,6 @@ function buildTurnSchedule(players, rounds, playMode) {
   }
 
   if (playMode === 'duos') {
-    // Cada ronda tiene tantos turnos de dúo como ceil(jugadores / 2), rotando para que canten parejo
     const turnsPerRound = Math.max(1, Math.ceil(players.length / 2));
     let lastPairKey = '';
     for (let r = 1; r <= rounds; r += 1) {
@@ -158,8 +168,6 @@ function buildTurnSchedule(players, rounds, playMode) {
     return schedule;
   }
 
-  // Modo 'mixed' (Sorpresa): mezcla turnos individuales y dúos aleatorios
-  let lastPairKey = '';
   for (let r = 1; r <= rounds; r += 1) {
     const order = shuffleArray(players);
     order.forEach((p) => {
@@ -167,24 +175,18 @@ function buildTurnSchedule(players, rounds, playMode) {
       if (makeDuo) {
         const others = players.filter((other) => other !== p);
         const partner = others[Math.floor(Math.random() * others.length)];
-        const pair = [p, partner];
-        lastPairKey = [...pair].sort().join('||');
-        schedule.push({ singers: pair, round: r, isDuo: true });
+        schedule.push({ singers: [p, partner], round: r, isDuo: true });
       } else {
         schedule.push({ singers: [p], round: r, isDuo: false });
       }
     });
   }
-  void lastPairKey;
   return schedule;
 }
 
 function makeRandomSpinConfig(nextId) {
-  // Duración bien impredecible: a veces rápida (2.1s), a veces eterna con suspenso (5.4s)
   const durationSec = Number((2.1 + Math.random() * 3.3).toFixed(2));
-  // Recorrido variable entre 20 y 46 cartas
   const winIndex = 20 + Math.floor(Math.random() * 27);
-  // 60% de las veces frena bien cerca de un borde (efecto "casi cae en la otra!")
   let jitterRatio;
   if (Math.random() < 0.6) {
     const sign = Math.random() < 0.5 ? -1 : 1;
@@ -205,13 +207,28 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const [engine, setEngine] = useState(null);
   const [sfxMuted, setSfxMuted] = useState(() => readStorage('gameSfxMuted', false));
 
-  const [phase, setPhase] = useState('setup'); // setup | roulette | singing | scoring | podium
+  // setup | roulette | countdown | singing | applause | scoring | podium
+  const [phase, setPhase] = useState('setup');
   const [players, setPlayers] = useState(() => readStorage('gamePlayers', ['Jugador 1', 'Jugador 2']));
   const [newPlayer, setNewPlayer] = useState('');
   const [rounds, setRounds] = useState(2);
-  const [playMode, setPlayMode] = useState('solo'); // solo | duos | mixed
+  const [playMode, setPlayMode] = useState('solo');
   const [poolSource, setPoolSource] = useState(() => (queue.length >= 2 ? 'queue' : 'mix'));
   const [useMic, setUseMic] = useState(true);
+  const [challengesEnabled, setChallengesEnabled] = useState(() =>
+    readStorage('gameChallengesEnabled', true)
+  );
+  const [applauseEnabled, setApplauseEnabled] = useState(() =>
+    readStorage('gameApplauseEnabled', true)
+  );
+
+  // Calibración de ruido ambiente
+  const [noiseFloor, setNoiseFloor] = useState(() =>
+    readStorage('gameNoiseFloor', DEFAULT_NOISE_FLOOR)
+  );
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibrationPct, setCalibrationPct] = useState(0);
+  const [calibrationDone, setCalibrationDone] = useState(false);
 
   const [duosVideos, setDuosVideos] = useState([]);
   const [loadingDuos, setLoadingDuos] = useState(false);
@@ -226,24 +243,41 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const [spinConfig, setSpinConfig] = useState({ id: 0, durationSec: 3.2, winIndex: 28, jitterRatio: 0 });
   const [spinning, setSpinning] = useState(false);
   const [selectedSong, setSelectedSong] = useState(null);
+  const [currentChallenge, setCurrentChallenge] = useState('');
 
+  // Buscador manual dentro del juego
   const [customQuery, setCustomQuery] = useState('');
-  const [customSearchMode, setCustomSearchMode] = useState('karaoke'); // karaoke | free
+  const [customSearchMode, setCustomSearchMode] = useState('karaoke');
   const [customSearching, setCustomSearching] = useState(false);
   const [customResults, setCustomResults] = useState([]);
   const [customError, setCustomError] = useState('');
   const [pickedManually, setPickedManually] = useState(false);
 
+  // Cuenta regresiva (3 -> 2 -> 1 -> 0)
+  const [countdownNum, setCountdownNum] = useState(3);
+
+  // Escenario en vivo + Fullscreen TV
+  const [isTvFullscreen, setIsTvFullscreen] = useState(false);
   const [micStatus, setMicStatus] = useState('idle');
   const [liveMetrics, setLiveMetrics] = useState(null);
+
+  // Aplausómetro
+  const [applauseLevel, setApplauseLevel] = useState(0);
+  const [applauseProgress, setApplauseProgress] = useState(0);
+  const [applauseBonusLive, setApplauseBonusLive] = useState(0);
+
+  // Puntaje final del turno
   const [lastResult, setLastResult] = useState(null);
   const [displayScore, setDisplayScore] = useState(0);
   const [scoreRevealed, setScoreRevealed] = useState(false);
+  const [challengeAwarded, setChallengeAwarded] = useState(false);
   const [burstEvent, setBurstEvent] = useState(null);
 
   const micSessionRef = useRef(null);
+  const applauseMeterRef = useRef(null);
+  const pendingScoreRef = useRef(null);
   const playerContainerRef = useRef(null);
-  const playerBoxRef = useRef(null);
+  const stageFullscreenRef = useRef(null);
   const ytPlayerRef = useRef(null);
   const finishTurnRef = useRef(null);
   const lastUiMetricAtRef = useRef(0);
@@ -259,12 +293,32 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   }, []);
 
   useEffect(() => {
+    const onFsChange = () => {
+      setIsTvFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  useEffect(() => {
     writeStorage('gamePlayers', players);
   }, [players]);
 
   useEffect(() => {
     writeStorage('gameSfxMuted', sfxMuted);
   }, [sfxMuted]);
+
+  useEffect(() => {
+    writeStorage('gameChallengesEnabled', challengesEnabled);
+  }, [challengesEnabled]);
+
+  useEffect(() => {
+    writeStorage('gameApplauseEnabled', applauseEnabled);
+  }, [applauseEnabled]);
+
+  useEffect(() => {
+    writeStorage('gameNoiseFloor', noiseFloor);
+  }, [noiseFloor]);
 
   const loadDuosCatalog = useCallback(async () => {
     if (duosVideos.length > 0 || loadingDuos) return;
@@ -313,6 +367,24 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     }
   };
 
+  const handleCalibrateNoise = async () => {
+    if (calibrating) return;
+    setCalibrating(true);
+    setCalibrationDone(false);
+    setCalibrationPct(0);
+    try {
+      const measured = await calibrateAmbientNoise(2500, (prog) => {
+        setCalibrationPct(Math.round(prog * 100));
+      });
+      setNoiseFloor(measured);
+      setCalibrationDone(true);
+    } catch {
+      setCalibrationDone(false);
+    } finally {
+      setCalibrating(false);
+    }
+  };
+
   const songPool = useMemo(() => {
     const raw =
       poolSource === 'duos'
@@ -341,6 +413,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       },
     [turnSchedule, turnIndex, players]
   );
+
   const totalTurns = turnSchedule.length || players.length * rounds;
   const currentSingers = currentTurn.singers;
   const currentSingersLabel = formatSingersLabel(currentSingers);
@@ -377,6 +450,8 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     return best;
   }, [performances]);
 
+  const podiumAwards = useMemo(() => computePodiumAwards(performances), [performances]);
+
   const pickRandomSong = useCallback(
     (excludeIds) => {
       if (songPool.length === 0) return null;
@@ -388,17 +463,18 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   );
 
   const triggerSpin = useCallback(
-    (excludeIds) => {
+    (excludeIds, isDuoTurn = false) => {
       const winner = pickRandomSong(excludeIds);
       if (!winner) return;
       setSelectedSong(winner);
       setPickedManually(false);
       setCustomResults([]);
       setCustomError('');
+      setCurrentChallenge(challengesEnabled ? pickRandomChallenge(isDuoTurn) : '');
       setSpinning(true);
       setSpinConfig((prev) => makeRandomSpinConfig(prev.id + 1));
     },
-    [pickRandomSong]
+    [pickRandomSong, challengesEnabled]
   );
 
   const handleCustomSearch = async (e) => {
@@ -439,6 +515,16 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     }
   };
 
+  const launchCountdownForSong = useCallback((song) => {
+    if (!song) return;
+    setSelectedSong(song);
+    setLiveMetrics(null);
+    setMicStatus('idle');
+    setUsedVideoIds((prev) => [...prev, song.videoId]);
+    setCountdownNum(3);
+    setPhase('countdown');
+  }, []);
+
   const handleSelectCustomSong = (song, startNow = false) => {
     setSelectedSong(song);
     setPickedManually(true);
@@ -446,10 +532,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     setCustomResults([]);
     setCustomError('');
     if (startNow) {
-      setLiveMetrics(null);
-      setMicStatus('idle');
-      setUsedVideoIds((prev) => [...prev, song.videoId]);
-      setPhase('singing');
+      launchCountdownForSong(song);
     }
   };
 
@@ -487,7 +570,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     setUsedVideoIds([]);
     setLastResult(null);
     setPhase('roulette');
-    triggerSpin([]);
+    triggerSpin([], Boolean(schedule[0]?.isDuo));
   };
 
   const handleReshufflePair = () => {
@@ -515,54 +598,198 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     }
   }, []);
 
-  const stopMicAndPlayer = useCallback(() => {
+  const stopAllMedia = useCallback(() => {
     const result = stopMicOnly();
     stopYtPlayerOnly();
+    if (applauseMeterRef.current) {
+      applauseMeterRef.current.stopEarly();
+      applauseMeterRef.current = null;
+    }
     return result;
   }, [stopMicOnly, stopYtPlayerOnly]);
 
-  const finishCurrentTurn = useCallback(() => {
-    const micScore = stopMicAndPlayer();
-    const finalScore = micScore || generateFictitiousScore();
-    const singers = currentTurn.singers;
-    const label = formatSingersLabel(singers);
-    const perfId = Date.now();
+  const commitTurnScore = useCallback(
+    (pending, applauseBonus = 0) => {
+      if (!pending) return;
+      const totalWithBonus = Math.min(100, pending.baseScore.total + applauseBonus);
+      const perfId = Date.now();
 
-    setLastResult({
-      id: perfId,
-      singers,
-      label,
+      const fullResult = {
+        id: perfId,
+        singers: pending.singers,
+        label: pending.label,
+        isDuo: pending.isDuo,
+        song: pending.song,
+        challenge: pending.challenge,
+        applauseBonus,
+        ...pending.baseScore,
+        total: totalWithBonus,
+      };
+
+      setLastResult(fullResult);
+      setChallengeAwarded(false);
+
+      setPerformances((prev) => [
+        ...prev,
+        {
+          id: perfId,
+          label: pending.label,
+          song: pending.song,
+          score: totalWithBonus,
+          energy: pending.baseScore.energy,
+          pitchStability: pending.baseScore.pitchStability,
+          maxCombo: pending.baseScore.maxCombo || 1,
+        },
+      ]);
+
+      setScores((prev) => {
+        const next = { ...prev };
+        pending.singers.forEach((name) => {
+          const entry = next[name] || { total: 0, turns: 0 };
+          next[name] = {
+            total: entry.total + totalWithBonus,
+            turns: entry.turns + 1,
+          };
+        });
+        return next;
+      });
+
+      setDisplayScore(0);
+      setScoreRevealed(false);
+      setPhase('scoring');
+      playDrumroll(850, sfxMuted);
+    },
+    [sfxMuted]
+  );
+
+  const finishCurrentTurn = useCallback(() => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    const micScore = stopMicOnly();
+    stopYtPlayerOnly();
+    const baseScore = micScore || generateFictitiousScore();
+
+    const pending = {
+      baseScore,
+      singers: currentTurn.singers,
+      label: formatSingersLabel(currentTurn.singers),
       isDuo: currentTurn.isDuo,
       song: selectedSong,
-      ...finalScore,
-    });
+      challenge: currentChallenge,
+    };
 
-    setPerformances((prev) => [
-      ...prev,
-      { id: perfId, label, song: selectedSong, score: finalScore.total },
-    ]);
-
-    setScores((prev) => {
-      const next = { ...prev };
-      singers.forEach((name) => {
-        const entry = next[name] || { total: 0, turns: 0 };
-        next[name] = {
-          total: entry.total + finalScore.total,
-          turns: entry.turns + 1,
-        };
-      });
-      return next;
-    });
-
-    setDisplayScore(0);
-    setScoreRevealed(false);
-    setPhase('scoring');
-    playDrumroll(850, sfxMuted);
-  }, [currentTurn, selectedSong, sfxMuted, stopMicAndPlayer]);
+    if (applauseEnabled && useMic) {
+      pendingScoreRef.current = pending;
+      setApplauseLevel(0);
+      setApplauseProgress(0);
+      setApplauseBonusLive(0);
+      setPhase('applause');
+    } else {
+      commitTurnScore(pending, 0);
+    }
+  }, [
+    stopMicOnly,
+    stopYtPlayerOnly,
+    currentTurn,
+    selectedSong,
+    currentChallenge,
+    applauseEnabled,
+    useMic,
+    commitTurnScore,
+  ]);
 
   useEffect(() => {
     finishTurnRef.current = finishCurrentTurn;
   }, [finishCurrentTurn]);
+
+  // Fase COUNTDOWN: 3 -> 2 -> 1 -> ¡A CANTAR!
+  useEffect(() => {
+    if (phase !== 'countdown') return undefined;
+
+    let step = 3;
+    playCountdownBeep(3, sfxMuted);
+
+    const timer = window.setInterval(() => {
+      step -= 1;
+      if (step >= 0) {
+        setCountdownNum(step);
+        playCountdownBeep(step, sfxMuted);
+      }
+      if (step < 0) {
+        window.clearInterval(timer);
+        setPhase('singing');
+      }
+    }, 820);
+
+    return () => window.clearInterval(timer);
+  }, [phase, sfxMuted]);
+
+  // Fase APPLAUSE: Aplausómetro del público (4.5s)
+  useEffect(() => {
+    if (phase !== 'applause') return undefined;
+    let cancelled = false;
+
+    const run = async () => {
+      try {
+        const meter = await startApplauseMeter({
+          durationMs: 4500,
+          noiseFloor,
+          onTick: ({ level, progress, currentBonus }) => {
+            if (cancelled) return;
+            setApplauseLevel(level);
+            setApplauseProgress(progress);
+            setApplauseBonusLive(currentBonus);
+            if (level > 55 && engine) {
+              engine.spawnBurst(
+                window.innerWidth * (0.2 + Math.random() * 0.6),
+                window.innerHeight * 0.72,
+                8,
+                1,
+                0
+              );
+            }
+          },
+          onFinish: (bonus) => {
+            if (cancelled) return;
+            applauseMeterRef.current = null;
+            const pending = pendingScoreRef.current;
+            pendingScoreRef.current = null;
+            commitTurnScore(pending, bonus);
+          },
+        });
+        if (cancelled) {
+          meter.stopEarly();
+        } else {
+          applauseMeterRef.current = meter;
+        }
+      } catch {
+        if (!cancelled) {
+          const pending = pendingScoreRef.current;
+          pendingScoreRef.current = null;
+          commitTurnScore(pending, 0);
+        }
+      }
+    };
+
+    run();
+
+    return () => {
+      cancelled = true;
+      if (applauseMeterRef.current) {
+        applauseMeterRef.current.stopEarly();
+        applauseMeterRef.current = null;
+      }
+    };
+  }, [phase, noiseFloor, engine, commitTurnScore]);
+
+  const handleSkipApplause = () => {
+    const bonus = applauseMeterRef.current ? applauseMeterRef.current.stopEarly() : applauseBonusLive;
+    applauseMeterRef.current = null;
+    const pending = pendingScoreRef.current;
+    pendingScoreRef.current = null;
+    commitTurnScore(pending, bonus);
+  };
 
   // Revelación dramática del puntaje
   useEffect(() => {
@@ -587,7 +814,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     return () => window.clearInterval(timer);
   }, [phase, lastResult, sfxMuted]);
 
-  // 1) Montar YouTube player inmediatamente al cantar (nunca bloqueado por el micrófono)
+  // 1) Montar YouTube player inmediatamente al cantar (independiente del mic)
   useEffect(() => {
     if (phase !== 'singing' || !selectedSong) return undefined;
     let cancelled = false;
@@ -627,7 +854,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     };
   }, [phase, selectedSong, stopYtPlayerOnly]);
 
-  // 2) Micrófono WASM independiente (se puede prender/apagar en vivo sin cortar el video)
+  // 2) Micrófono WASM independiente (con umbral calibrado y live ON/OFF)
   useEffect(() => {
     if (phase !== 'singing') return undefined;
     let cancelled = false;
@@ -655,7 +882,8 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               stopMicOnly();
               setMicStatus('denied');
             }
-          }
+          },
+          noiseFloor
         );
         if (cancelled) {
           session.stop();
@@ -674,20 +902,12 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       cancelled = true;
       stopMicOnly();
     };
-  }, [phase, useMic, engine, stopMicOnly]);
+  }, [phase, useMic, engine, noiseFloor, stopMicOnly]);
 
   const handleRouletteEnd = useCallback(() => {
     setSpinning(false);
     setBurstEvent({ id: Date.now(), kind: 'starburst' });
   }, []);
-
-  const handleStartSinging = () => {
-    if (!selectedSong) return;
-    setLiveMetrics(null);
-    setMicStatus('idle');
-    setUsedVideoIds((prev) => [...prev, selectedSong.videoId]);
-    setPhase('singing');
-  };
 
   const handleComboUp = useCallback(
     (tier) => {
@@ -724,6 +944,17 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     });
   };
 
+  const handleToggleChallengeBonus = () => {
+    if (!lastResult?.challenge) return;
+    if (challengeAwarded) {
+      handleAdjustScore(-15);
+      setChallengeAwarded(false);
+    } else {
+      handleAdjustScore(15);
+      setChallengeAwarded(true);
+    }
+  };
+
   const handleNextTurn = () => {
     const nextIdx = turnIndex + 1;
     if (nextIdx >= totalTurns) {
@@ -732,17 +963,18 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       setBurstEvent({ id: Date.now(), kind: 'cannons' });
       return;
     }
+    const nextTurn = turnSchedule[nextIdx];
     setTurnIndex(nextIdx);
     setCustomQuery('');
     setCustomResults([]);
     setCustomError('');
     setPickedManually(false);
     setPhase('roulette');
-    triggerSpin(usedVideoIds);
+    triggerSpin(usedVideoIds, Boolean(nextTurn?.isDuo));
   };
 
-  const handleFullscreen = () => {
-    const el = playerBoxRef.current;
+  const handleToggleTvFullscreen = () => {
+    const el = stageFullscreenRef.current;
     if (!el) return;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -752,7 +984,10 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   };
 
   const handleExitGame = () => {
-    stopMicAndPlayer();
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    stopAllMedia();
     engine?.clearParticles?.();
     onBack();
   };
@@ -827,7 +1062,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               ¡Show de Karaoke Arcade!
             </h1>
             <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
-              Ruleta impredecible en WebAssembly, modo Individual o Parejas (2 mics), detector de notas musicales y podio con confeti.
+              Ruleta impredecible en WebAssembly, modo Individual o Parejas, retos locos, aplausómetro y placa descargable del podio.
             </p>
           </div>
 
@@ -880,31 +1115,16 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           </div>
 
-          {/* Modalidad: Individual / Parejas 2 mics / Sorpresa */}
+          {/* Modalidad: Individual / Parejas / Sorpresa */}
           <div className="space-y-2">
             <p className="text-[11px] font-black uppercase tracking-widest text-slate-500 dark:text-zinc-400">
               Modalidad de micrófonos
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {[
-                {
-                  id: 'solo',
-                  label: 'Individual',
-                  desc: '1 cantante por turno',
-                  icon: User,
-                },
-                {
-                  id: 'duos',
-                  label: 'Parejas (2 mics)',
-                  desc: 'Sortea 2 personas por tema',
-                  icon: Users,
-                },
-                {
-                  id: 'mixed',
-                  label: 'Sorpresa',
-                  desc: 'Mezcla solos y parejas random',
-                  icon: Sparkles,
-                },
+                { id: 'solo', label: 'Individual', desc: '1 cantante por turno', icon: User },
+                { id: 'duos', label: 'Parejas (2 mics)', desc: 'Sortea 2 personas por tema', icon: Users },
+                { id: 'mixed', label: 'Sorpresa', desc: 'Mezcla solos y parejas random', icon: Sparkles },
               ].map((opt) => {
                 const Icon = opt.icon;
                 const active = playMode === opt.id;
@@ -930,7 +1150,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           </div>
 
-          {/* Opciones */}
+          {/* Opciones principales */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="p-4 rounded-2xl border bg-slate-50 border-slate-200 dark:bg-zinc-900/60 dark:border-zinc-800 space-y-2">
               <p className="text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-zinc-400">
@@ -994,6 +1214,57 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
                 {useMic ? 'Micrófono WASM DSP' : 'Solo Jurado'}
               </button>
             </div>
+          </div>
+
+          {/* Extras de Show: Retos, Aplausómetro y Calibración de ruido */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setChallengesEnabled((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors ${
+                challengesEnabled
+                  ? 'bg-violet-500/15 border-violet-500/35 text-violet-700 dark:text-violet-300'
+                  : 'bg-slate-50 border-slate-200 text-slate-500 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400'
+              }`}
+            >
+              <Dices className="w-3.5 h-3.5" />
+              Retos locos: {challengesEnabled ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setApplauseEnabled((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors ${
+                applauseEnabled && useMic
+                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300'
+                  : 'bg-slate-50 border-slate-200 text-slate-500 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-400'
+              }`}
+            >
+              👏 Aplausómetro: {applauseEnabled && useMic ? 'ON' : 'OFF'}
+            </button>
+
+            {useMic && (
+              <button
+                type="button"
+                disabled={calibrating}
+                onClick={handleCalibrateNoise}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border bg-slate-50 border-slate-200 text-slate-700 hover:border-rose-400 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-300 disabled:opacity-60"
+              >
+                {calibrating ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-500" />
+                    Midiendo ruido... {calibrationPct}%
+                  </>
+                ) : (
+                  <>
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    {calibrationDone
+                      ? `Calibrado (${Math.round(noiseFloor * 1000)})`
+                      : 'Calibrar ruido (2.5s)'}
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           {duosError && (
@@ -1091,6 +1362,31 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           )}
 
+          {/* Tarjeta de Reto / Prenda opcional */}
+          {challengesEnabled && currentChallenge && (
+            <div className="max-w-xl mx-auto p-3.5 rounded-2xl border border-violet-500/30 bg-violet-500/10 flex items-center justify-between gap-3 text-left">
+              <div className="min-w-0">
+                <p className="text-[10px] font-black uppercase tracking-widest text-violet-600 dark:text-violet-300 flex items-center gap-1">
+                  <Dices className="w-3.5 h-3.5" />
+                  Reto opcional (+15 pts del jurado)
+                </p>
+                <p className="text-xs sm:text-sm font-bold text-slate-800 dark:text-zinc-100 mt-0.5">
+                  {currentChallenge}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setCurrentChallenge(pickRandomChallenge(currentTurn.isDuo, currentChallenge))
+                }
+                title="Cambiar reto"
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border border-violet-500/30 bg-white/70 dark:bg-zinc-900 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 shrink-0"
+              >
+                Otro reto
+              </button>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
             {currentTurn.isDuo && players.length > 2 && (
               <button
@@ -1107,7 +1403,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             <button
               type="button"
               disabled={spinning}
-              onClick={() => triggerSpin(usedVideoIds)}
+              onClick={() => triggerSpin(usedVideoIds, currentTurn.isDuo)}
               className="flex items-center gap-2 px-5 py-3 rounded-xl font-bold text-sm border border-slate-200 bg-slate-100 text-slate-800 hover:bg-slate-200 dark:bg-zinc-900 dark:border-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
             >
               <Shuffle className="w-4 h-4" />
@@ -1117,7 +1413,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             <button
               type="button"
               disabled={spinning || !selectedSong}
-              onClick={handleStartSinging}
+              onClick={() => launchCountdownForSong(selectedSong)}
               className={`flex items-center gap-2 px-8 py-3 rounded-xl font-black text-sm bg-gradient-to-r from-rose-600 to-orange-500 text-white shadow-lg shadow-rose-500/30 hover:opacity-95 disabled:opacity-40 transition-transform ${
                 !spinning ? 'scale-105' : ''
               }`}
@@ -1127,7 +1423,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </button>
           </div>
 
-          {/* Buscador manual dentro del juego (Karaoke o Video musical libre / link directo) */}
+          {/* Buscador manual dentro del juego */}
           <div className="pt-5 mt-2 border-t border-slate-200 dark:border-zinc-800 text-left space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-black uppercase tracking-widest text-slate-500 dark:text-zinc-400">
@@ -1186,9 +1482,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               </button>
             </form>
 
-            {customError && (
-              <p className="text-xs font-semibold text-rose-500">{customError}</p>
-            )}
+            {customError && <p className="text-xs font-semibold text-rose-500">{customError}</p>}
 
             {customResults.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
@@ -1232,39 +1526,113 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         </div>
       )}
 
-      {/* FASE 3: CANTANDO CON ESCENARIO CANVAS + WASM DSP */}
+      {/* FASE 2.5: CUENTA REGRESIVA 3 - 2 - 1 - ¡A CANTAR! */}
+      {phase === 'countdown' && (
+        <div className="rounded-3xl border border-zinc-800 bg-zinc-950 text-white p-8 sm:p-12 shadow-2xl text-center space-y-6">
+          <div className="space-y-1">
+            <p className="text-xs font-black uppercase tracking-[0.25em] text-rose-400">
+              {currentTurn.isDuo ? '¡Agarren los 2 micrófonos!' : '¡Agarrá el micrófono!'}
+            </p>
+            <h2 className="text-3xl sm:text-5xl font-black tracking-tight">
+              {currentSingersLabel}
+            </h2>
+            <p className="text-xs sm:text-sm text-zinc-400 line-clamp-1 max-w-lg mx-auto">
+              {selectedSong?.title}
+            </p>
+          </div>
+
+          <div
+            key={countdownNum}
+            className="py-4 text-7xl sm:text-9xl font-black tracking-tighter bg-clip-text text-transparent bg-gradient-to-r from-amber-400 via-orange-500 to-rose-500 animate-bounce"
+          >
+            {countdownNum > 0 ? countdownNum : '¡A CANTAR!'}
+          </div>
+
+          {challengesEnabled && currentChallenge && (
+            <p className="max-w-md mx-auto text-xs sm:text-sm font-bold text-violet-300 bg-violet-500/15 border border-violet-500/30 rounded-2xl px-4 py-2.5">
+              🎲 Reto: {currentChallenge}
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setPhase('singing')}
+            className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-400 hover:text-white"
+          >
+            <FastForward className="w-3.5 h-3.5" />
+            Saltar cuenta regresiva
+          </button>
+        </div>
+      )}
+
+      {/* FASE 3: CANTANDO (MODO TV FULLSCREEN INTEGRADO CON VIDEO + VISUALIZADOR WASM) */}
       {phase === 'singing' && selectedSong && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border bg-white border-slate-200 dark:bg-zinc-900 dark:border-zinc-800">
-            <div>
+        <div
+          ref={stageFullscreenRef}
+          className={
+            isTvFullscreen
+              ? 'h-screen w-screen bg-zinc-950 text-zinc-100 p-4 flex flex-col gap-3'
+              : 'space-y-4'
+          }
+        >
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 p-3.5 sm:p-4 rounded-2xl border ${
+              isTvFullscreen
+                ? 'bg-zinc-900/90 border-zinc-800 shrink-0'
+                : 'bg-white border-slate-200 dark:bg-zinc-900 dark:border-zinc-800'
+            }`}
+          >
+            <div className="min-w-0">
               <span className="text-[11px] font-black uppercase tracking-widest text-rose-500 flex items-center gap-1.5">
                 Ronda {currentRound}/{rounds} · {currentTurn.isDuo ? 'Dúo (2 Mics)' : 'Al micrófono'}
               </span>
-              <h2 className="text-xl font-black">{currentSingersLabel}</h2>
+              <h2 className="text-lg sm:text-xl font-black truncate">{currentSingersLabel}</h2>
+              {challengesEnabled && currentChallenge && (
+                <p className="text-[11px] font-semibold text-violet-500 dark:text-violet-300 truncate max-w-md">
+                  🎲 {currentChallenge}
+                </p>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setUseMic((prev) => !prev)}
                 title={useMic ? 'Apagar micrófono en vivo' : 'Prender micrófono en vivo'}
                 className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
                   useMic && micStatus === 'active'
-                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
-                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:bg-zinc-950 dark:border-zinc-700 dark:text-zinc-300'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                    : isTvFullscreen
+                    ? 'bg-zinc-950 border-zinc-700 text-zinc-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-zinc-950 dark:border-zinc-700 dark:text-zinc-300'
                 }`}
               >
                 {useMic ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
                 {useMic ? 'Mic ON' : 'Mic OFF'}
               </button>
+
               <button
                 type="button"
-                onClick={handleFullscreen}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-zinc-950 dark:border-zinc-700 dark:text-zinc-200"
+                onClick={handleToggleTvFullscreen}
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border ${
+                  isTvFullscreen
+                    ? 'bg-zinc-950 border-zinc-700 text-zinc-200 hover:bg-zinc-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-zinc-950 dark:border-zinc-700 dark:text-zinc-200'
+                }`}
               >
-                <Maximize2 className="w-3.5 h-3.5" />
-                TV
+                {isTvFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    Salir TV
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    Modo TV
+                  </>
+                )}
               </button>
+
               <button
                 type="button"
                 onClick={finishCurrentTurn}
@@ -1277,19 +1645,71 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
           </div>
 
           <div
-            ref={playerBoxRef}
-            className="aspect-video w-full rounded-2xl overflow-hidden shadow-2xl bg-black ring-1 ring-slate-200 dark:ring-white/10"
+            className={
+              isTvFullscreen
+                ? 'flex-1 min-h-0 w-full rounded-2xl overflow-hidden shadow-2xl bg-black ring-1 ring-white/10'
+                : 'aspect-video w-full rounded-2xl overflow-hidden shadow-2xl bg-black ring-1 ring-slate-200 dark:ring-white/10'
+            }
           >
             <div ref={playerContainerRef} className="w-full h-full" />
           </div>
 
-          <GameStageCanvas
-            engine={engine}
-            micSessionRef={micSessionRef}
-            micStatus={micStatus}
-            liveMetrics={liveMetrics}
-            onComboUp={handleComboUp}
-          />
+          <div className={isTvFullscreen ? 'shrink-0' : ''}>
+            <GameStageCanvas
+              engine={engine}
+              micSessionRef={micSessionRef}
+              micStatus={micStatus}
+              liveMetrics={liveMetrics}
+              onComboUp={handleComboUp}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* FASE 3.5: APLAUSÓMETRO DEL PÚBLICO */}
+      {phase === 'applause' && (
+        <div className="rounded-3xl border border-amber-500/40 bg-zinc-950 text-white p-8 sm:p-10 shadow-2xl text-center space-y-6">
+          <div className="space-y-1">
+            <span className="text-xs font-black uppercase tracking-[0.2em] text-amber-400">
+              ¡Bonus del público!
+            </span>
+            <h2 className="text-3xl sm:text-4xl font-black">
+              👏 ¡APLAUSOS Y GRITOS! 🔊
+            </h2>
+            <p className="text-xs text-zinc-400">
+              Hagan ruido para sumar hasta +15 pts extra a {currentSingersLabel}
+            </p>
+          </div>
+
+          <div className="max-w-md mx-auto space-y-3">
+            <div className="h-8 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden p-1">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-rose-500 transition-all duration-75"
+                style={{ width: `${Math.max(6, applauseLevel)}%` }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between text-xs font-black">
+              <span className="text-zinc-400">Ruido en sala: {applauseLevel}%</span>
+              <span className="text-amber-400 text-base">+{applauseBonusLive} pts bonus</span>
+            </div>
+
+            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-white/80 transition-all duration-75"
+                style={{ width: `${Math.round((1 - applauseProgress) * 100)}%` }}
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSkipApplause}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border border-zinc-800 text-zinc-400 hover:text-white"
+          >
+            <FastForward className="w-3.5 h-3.5" />
+            Ver puntaje ya
+          </button>
         </div>
       )}
 
@@ -1317,6 +1737,11 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             >
               {displayScore}
             </div>
+            {lastResult.applauseBonus > 0 && (
+              <span className="inline-block mt-2 px-3 py-0.5 rounded-full text-xs font-black bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
+                Incluye +{lastResult.applauseBonus} pts del Aplausómetro 👏
+              </span>
+            )}
             {scoreRevealed && (
               <div className="animate-[slide-up_0.3s_ease-out]">
                 <p className="text-lg sm:text-xl font-black uppercase tracking-tight mt-2">
@@ -1348,7 +1773,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             ))}
           </div>
 
-          {/* Ajuste manual del jurado */}
+          {/* Ajuste manual del jurado + Cumplió reto */}
           <div className="flex flex-wrap items-center justify-center gap-2">
             <span className="text-xs font-bold text-slate-500 dark:text-zinc-400 mr-1">
               Jurado:
@@ -1375,6 +1800,20 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               <Flame className="w-3.5 h-3.5" />
               +10 Ovación
             </button>
+            {lastResult.challenge && (
+              <button
+                type="button"
+                onClick={handleToggleChallengeBonus}
+                className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-black border transition-colors ${
+                  challengeAwarded
+                    ? 'bg-violet-600 text-white border-violet-500'
+                    : 'border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-300 hover:bg-violet-500/25'
+                }`}
+              >
+                <Dices className="w-3.5 h-3.5" />
+                {challengeAwarded ? '✓ Reto (+15)' : '+15 Cumplió reto'}
+              </button>
+            )}
           </div>
 
           {/* Ranking parcial */}
@@ -1421,7 +1860,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         </div>
       )}
 
-      {/* FASE 5: PODIO FINAL */}
+      {/* FASE 5: PODIO FINAL + PREMIOS GRACIOSOS + PLACA PNG WHATSAPP */}
       {phase === 'podium' && (
         <div className="rounded-3xl border bg-white border-slate-200 dark:bg-zinc-950 dark:border-zinc-800 p-6 sm:p-8 shadow-xl space-y-6 text-center">
           <div>
@@ -1454,7 +1893,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
           </div>
 
           {bestPerformance && (
-            <div className="max-w-md mx-auto p-3.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 flex items-center gap-3 text-left">
+            <div className="max-w-lg mx-auto p-3.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 flex items-center gap-3 text-left">
               <Award className="w-7 h-7 text-amber-500 shrink-0" />
               <div className="min-w-0">
                 <p className="text-[10px] font-black uppercase tracking-widest text-amber-600 dark:text-amber-400">
@@ -1467,8 +1906,31 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
             </div>
           )}
 
+          {/* Premios graciosos de la noche */}
+          {podiumAwards.length > 0 && (
+            <div className="max-w-lg mx-auto space-y-2.5 text-left">
+              <p className="text-[11px] font-black uppercase tracking-widest text-center text-slate-500 dark:text-zinc-400">
+                Premios de la noche
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {podiumAwards.map((aw) => (
+                  <div
+                    key={aw.id}
+                    className="p-3 rounded-2xl border bg-slate-50 border-slate-200 dark:bg-zinc-900 dark:border-zinc-800"
+                  >
+                    <p className="text-[11px] font-black uppercase tracking-wide text-rose-500">
+                      {aw.emoji} {aw.title}
+                    </p>
+                    <p className="text-sm font-black truncate mt-0.5">{aw.winner}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-zinc-400">{aw.detail}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {ranking.length > 3 && (
-            <div className="max-w-md mx-auto space-y-2 text-left">
+            <div className="max-w-lg mx-auto space-y-2 text-left">
               {ranking.slice(3).map((row, idx) => (
                 <div
                   key={row.name}
@@ -1487,12 +1949,24 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
             <button
               type="button"
+              onClick={() =>
+                downloadPodiumCard({ ranking, bestPerformance, awards: podiumAwards })
+              }
+              className="flex items-center gap-2 px-6 py-3 rounded-xl font-black text-sm bg-emerald-600 text-white hover:bg-emerald-500 shadow-lg shadow-emerald-600/25"
+            >
+              <Download className="w-4 h-4" />
+              Guardar placa (PNG)
+            </button>
+
+            <button
+              type="button"
               onClick={startNewGame}
               className="flex items-center gap-2 px-6 py-3 rounded-xl font-black text-sm bg-gradient-to-r from-rose-600 to-orange-500 text-white shadow-lg shadow-rose-500/30"
             >
               <RotateCcw className="w-4 h-4" />
               Revancha
             </button>
+
             <button
               type="button"
               onClick={() => {

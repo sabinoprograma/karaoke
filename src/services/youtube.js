@@ -190,9 +190,11 @@ export async function searchKaraokeVideos({
   genreLabel = '',
   isCategory = false,
   useSharedCache = true,
+  strictKaraoke = true,
 }) {
-  const fullQuery = buildFullQuery(query);
-  const cacheKey = `${CACHE_VERSION}${fullQuery.toLowerCase()}_${pageToken || 'first'}`;
+  const fullQuery = strictKaraoke ? buildFullQuery(query) : query.trim();
+  const modeTag = strictKaraoke ? '' : 'free_';
+  const cacheKey = `${CACHE_VERSION}${modeTag}${fullQuery.toLowerCase()}_${pageToken || 'first'}`;
 
   // 1) Caché local (solo primera página)
   if (!pageToken) {
@@ -225,7 +227,8 @@ export async function searchKaraokeVideos({
       throw err;
     }
 
-    const videos = filterCleanTitles(mapItems(data.items || [], genreLabel));
+    const mapped = mapItems(data.items || [], genreLabel);
+    const videos = strictKaraoke ? filterCleanTitles(mapped) : mapped;
     if (!pageToken && videos.length === 0) {
       throw new Error('No se encontraron resultados');
     }
@@ -269,7 +272,8 @@ export async function searchKaraokeVideos({
 
       if (res.ok) {
         nextKeyPointer = (idx + 1) % KEY_POOL.length;
-        const titleFiltered = filterCleanTitles(mapItems(data.items || [], genreLabel));
+        const mapped = mapItems(data.items || [], genreLabel);
+        const titleFiltered = strictKaraoke ? filterCleanTitles(mapped) : mapped;
         const videos = await enrichAndFilterByDuration(titleFiltered, apiKey);
 
         if (!pageToken && videos.length === 0) {

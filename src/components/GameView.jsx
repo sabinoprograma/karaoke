@@ -22,9 +22,16 @@ import {
   User,
   Sparkles,
   Loader2,
+  Search,
+  Video,
 } from 'lucide-react';
 import { CATEGORIES, DUOS_QUERIES } from '../data/categories';
 import { readStorage, writeStorage } from '../utils/cache';
+import {
+  extractYouTubeVideoId,
+  FALLBACK_THUMBNAIL,
+  fetchVideoMetadataOEmbed,
+} from '../utils/youtubeUrl';
 import {
   generateFictitiousScore,
   getScoreVerdict,
@@ -220,6 +227,13 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
   const [spinning, setSpinning] = useState(false);
   const [selectedSong, setSelectedSong] = useState(null);
 
+  const [customQuery, setCustomQuery] = useState('');
+  const [customSearchMode, setCustomSearchMode] = useState('karaoke'); // karaoke | free
+  const [customSearching, setCustomSearching] = useState(false);
+  const [customResults, setCustomResults] = useState([]);
+  const [customError, setCustomError] = useState('');
+  const [pickedManually, setPickedManually] = useState(false);
+
   const [micStatus, setMicStatus] = useState('idle');
   const [liveMetrics, setLiveMetrics] = useState(null);
   const [lastResult, setLastResult] = useState(null);
@@ -378,11 +392,66 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       const winner = pickRandomSong(excludeIds);
       if (!winner) return;
       setSelectedSong(winner);
+      setPickedManually(false);
+      setCustomResults([]);
+      setCustomError('');
       setSpinning(true);
       setSpinConfig((prev) => makeRandomSpinConfig(prev.id + 1));
     },
     [pickRandomSong]
   );
+
+  const handleCustomSearch = async (e) => {
+    e.preventDefault();
+    const trimmed = customQuery.trim();
+    if (!trimmed) return;
+    setCustomSearching(true);
+    setCustomError('');
+    setCustomResults([]);
+
+    try {
+      const directId = extractYouTubeVideoId(trimmed);
+      if (directId) {
+        const meta = await fetchVideoMetadataOEmbed(directId);
+        setSelectedSong(meta);
+        setPickedManually(true);
+        setSpinning(false);
+        setCustomQuery('');
+        return;
+      }
+
+      const res = await searchKaraokeVideos({
+        query: trimmed,
+        maxResults: 12,
+        genreLabel: customSearchMode === 'karaoke' ? 'Karaoke' : 'Video musical',
+        isCategory: false,
+        useSharedCache: isFirebaseConfigured,
+        strictKaraoke: customSearchMode === 'karaoke',
+      });
+      setCustomResults((res.videos || []).slice(0, 6));
+      if (!res.videos?.length) {
+        setCustomError('No se encontraron resultados.');
+      }
+    } catch (err) {
+      setCustomError(err.message || 'Error al buscar en YouTube.');
+    } finally {
+      setCustomSearching(false);
+    }
+  };
+
+  const handleSelectCustomSong = (song, startNow = false) => {
+    setSelectedSong(song);
+    setPickedManually(true);
+    setSpinning(false);
+    setCustomResults([]);
+    setCustomError('');
+    if (startNow) {
+      setLiveMetrics(null);
+      setMicStatus('idle');
+      setUsedVideoIds((prev) => [...prev, song.videoId]);
+      setPhase('singing');
+    }
+  };
 
   const handleAddPlayer = (e) => {
     e.preventDefault();
@@ -628,6 +697,10 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       return;
     }
     setTurnIndex(nextIdx);
+    setCustomQuery('');
+    setCustomResults([]);
+    setCustomError('');
+    setPickedManually(false);
     setPhase('roulette');
     triggerSpin(usedVideoIds);
   };
@@ -974,7 +1047,7 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
           {selectedSong && !spinning && (
             <div className="animate-[slide-up_0.3s_ease-out] space-y-1">
               <p className="text-xs font-black uppercase tracking-widest text-emerald-500">
-                Tema sorteado
+                {pickedManually ? 'Tema elegido a mano' : 'Tema sorteado'}
               </p>
               <p className="text-lg font-black line-clamp-2 max-w-xl mx-auto">
                 {selectedSong.title}
@@ -1016,6 +1089,109 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               <Play className="w-4 h-4 fill-current" />
               ¡CANTAR AHORA!
             </button>
+          </div>
+
+          {/* Buscador manual dentro del juego (Karaoke o Video musical libre / link directo) */}
+          <div className="pt-5 mt-2 border-t border-slate-200 dark:border-zinc-800 text-left space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-black uppercase tracking-widest text-slate-500 dark:text-zinc-400">
+                ¿Preferís elegir el tema? Buscalo acá sin salir del juego
+              </p>
+              <div className="inline-flex rounded-xl p-0.5 bg-slate-100 border border-slate-200 dark:bg-zinc-900 dark:border-zinc-800 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setCustomSearchMode('karaoke')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors ${
+                    customSearchMode === 'karaoke'
+                      ? 'bg-rose-600 text-white'
+                      : 'text-slate-600 dark:text-zinc-400'
+                  }`}
+                >
+                  <Mic className="w-3 h-3" />
+                  Karaoke
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomSearchMode('free')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors ${
+                    customSearchMode === 'free'
+                      ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-black'
+                      : 'text-slate-600 dark:text-zinc-400'
+                  }`}
+                >
+                  <Video className="w-3 h-3" />
+                  Video / Libre
+                </button>
+              </div>
+            </div>
+
+            <form onSubmit={handleCustomSearch} className="flex gap-2">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={customQuery}
+                  onChange={(e) => setCustomQuery(e.target.value)}
+                  placeholder={
+                    customSearchMode === 'karaoke'
+                      ? 'Buscar karaoke o pegar link de YouTube...'
+                      : 'Buscar cualquier videoclip / canción o pegar link...'
+                  }
+                  className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm border bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-rose-500 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={customSearching || !customQuery.trim()}
+                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-black bg-slate-900 text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-black dark:hover:bg-white disabled:opacity-40"
+              >
+                {customSearching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                Buscar
+              </button>
+            </form>
+
+            {customError && (
+              <p className="text-xs font-semibold text-rose-500">{customError}</p>
+            )}
+
+            {customResults.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                {customResults.map((song) => (
+                  <div
+                    key={song.videoId}
+                    className="flex items-center gap-2.5 p-2 rounded-xl border bg-slate-50 border-slate-200 hover:border-rose-400 dark:bg-zinc-900 dark:border-zinc-800 dark:hover:border-rose-500/60 transition-colors"
+                  >
+                    <div className="w-20 aspect-video rounded-lg overflow-hidden bg-zinc-800 shrink-0 relative">
+                      <img
+                        src={song.thumbnail || FALLBACK_THUMBNAIL}
+                        alt=""
+                        className="w-full h-full object-cover"
+                      />
+                      {song.durationLabel && (
+                        <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/80 text-white text-[9px] font-bold">
+                          {song.durationLabel}
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold line-clamp-2 leading-tight text-slate-800 dark:text-zinc-100">
+                        {song.title}
+                      </p>
+                      <p className="text-[10px] text-slate-500 dark:text-zinc-400 truncate uppercase mt-0.5">
+                        {song.channelTitle}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCustomSong(song, true)}
+                      className="px-3 py-2 rounded-lg text-[11px] font-black bg-rose-600 text-white hover:bg-rose-500 shrink-0"
+                    >
+                      Cantar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -38,26 +38,38 @@ export function generateFictitiousScore() {
   };
 }
 
-export async function startWasmMicSession(engine, onMetrics) {
+export async function startWasmMicSession(engine, onMetrics, onDisconnected) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('Tu navegador no soporta acceso al micrófono.');
   }
 
+  // echoCancellation/noiseSuppression en false evita que Chrome en Windows active
+  // el modo Comunicación/Hands-Free que congela la reproducción de YouTube.
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
+      echoCancellation: false,
+      noiseSuppression: false,
       autoGainControl: false,
     },
   });
 
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
   const source = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 2048;
   analyser.smoothingTimeConstant = 0.72;
   source.connect(analyser);
+
+  const track = stream.getAudioTracks()[0];
+  if (track) {
+    track.onended = () => {
+      onDisconnected?.();
+    };
+  }
 
   const sampleRate = audioCtx.sampleRate;
   const timeTemp = new Float32Array(1024);

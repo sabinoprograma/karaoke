@@ -499,18 +499,27 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     );
   };
 
-  const stopMicAndPlayer = useCallback(() => {
+  const stopMicOnly = useCallback(() => {
     let result = null;
     if (micSessionRef.current) {
       result = micSessionRef.current.stop();
       micSessionRef.current = null;
     }
+    return result;
+  }, []);
+
+  const stopYtPlayerOnly = useCallback(() => {
     if (ytPlayerRef.current && typeof ytPlayerRef.current.destroy === 'function') {
       ytPlayerRef.current.destroy();
       ytPlayerRef.current = null;
     }
-    return result;
   }, []);
+
+  const stopMicAndPlayer = useCallback(() => {
+    const result = stopMicOnly();
+    stopYtPlayerOnly();
+    return result;
+  }, [stopMicOnly, stopYtPlayerOnly]);
 
   const finishCurrentTurn = useCallback(() => {
     const micScore = stopMicAndPlayer();
@@ -578,34 +587,12 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     return () => window.clearInterval(timer);
   }, [phase, lastResult, sfxMuted]);
 
-  // Montar YouTube player + Micrófono WASM durante 'singing'
+  // 1) Montar YouTube player inmediatamente al cantar (nunca bloqueado por el micrófono)
   useEffect(() => {
     if (phase !== 'singing' || !selectedSong) return undefined;
     let cancelled = false;
 
-    const setup = async () => {
-      if (useMic) {
-        try {
-          const session = await startWasmMicSession(engine, (metrics) => {
-            const now = performance.now();
-            if (now - lastUiMetricAtRef.current >= 75 && !cancelled) {
-              lastUiMetricAtRef.current = now;
-              setLiveMetrics(metrics);
-            }
-          });
-          if (cancelled) {
-            session.stop();
-          } else {
-            micSessionRef.current = session;
-            setMicStatus('active');
-          }
-        } catch {
-          if (!cancelled) setMicStatus('denied');
-        }
-      } else {
-        setMicStatus('off');
-      }
-
+    const mountPlayer = async () => {
       try {
         const YT = await loadYouTubeIframeApi();
         if (cancelled || !playerContainerRef.current) return;
@@ -632,13 +619,62 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
       }
     };
 
-    setup();
+    mountPlayer();
 
     return () => {
       cancelled = true;
-      stopMicAndPlayer();
+      stopYtPlayerOnly();
     };
-  }, [phase, selectedSong, useMic, engine, stopMicAndPlayer]);
+  }, [phase, selectedSong, stopYtPlayerOnly]);
+
+  // 2) Micrófono WASM independiente (se puede prender/apagar en vivo sin cortar el video)
+  useEffect(() => {
+    if (phase !== 'singing') return undefined;
+    let cancelled = false;
+
+    const mountMic = async () => {
+      if (!useMic) {
+        stopMicOnly();
+        setMicStatus('off');
+        setLiveMetrics(null);
+        return;
+      }
+
+      try {
+        const session = await startWasmMicSession(
+          engine,
+          (metrics) => {
+            const now = performance.now();
+            if (now - lastUiMetricAtRef.current >= 75 && !cancelled) {
+              lastUiMetricAtRef.current = now;
+              setLiveMetrics(metrics);
+            }
+          },
+          () => {
+            if (!cancelled) {
+              stopMicOnly();
+              setMicStatus('denied');
+            }
+          }
+        );
+        if (cancelled) {
+          session.stop();
+        } else {
+          micSessionRef.current = session;
+          setMicStatus('active');
+        }
+      } catch {
+        if (!cancelled) setMicStatus('denied');
+      }
+    };
+
+    mountMic();
+
+    return () => {
+      cancelled = true;
+      stopMicOnly();
+    };
+  }, [phase, useMic, engine, stopMicOnly]);
 
   const handleRouletteEnd = useCallback(() => {
     setSpinning(false);
@@ -1207,7 +1243,20 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
               <h2 className="text-xl font-black">{currentSingersLabel}</h2>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setUseMic((prev) => !prev)}
+                title={useMic ? 'Apagar micrófono en vivo' : 'Prender micrófono en vivo'}
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-colors ${
+                  useMic && micStatus === 'active'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:bg-zinc-950 dark:border-zinc-700 dark:text-zinc-300'
+                }`}
+              >
+                {useMic ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                {useMic ? 'Mic ON' : 'Mic OFF'}
+              </button>
               <button
                 type="button"
                 onClick={handleFullscreen}

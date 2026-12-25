@@ -1,0 +1,15 @@
+[package]
+name = "karaoke-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust WebAssembly DSP (YIN pitch detection), spectrum physics, roulette kinematics & particle engine for YT-Karaoke Game Mode"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

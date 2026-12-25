@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:wasm": "cargo build --manifest-path wasm-engine/Cargo.toml --target wasm32-unknown-unknown --release && cp wasm-engine/target/wasm32-unknown-unknown/release/karaoke_engine.wasm public/karaoke-engine.wasm",
     "lint": "eslint .",
     "preview": "vite preview",
     "predeploy": "npm run build",

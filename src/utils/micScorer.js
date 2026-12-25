@@ -1,7 +1,8 @@
 /**
- * Analizador simple de micrófono en tiempo real usando Web Audio API.
+ * Sesión de micrófono conectada al motor Rust WebAssembly (YIN pitch + RMS + combo).
  * 100% local en memoria: no graba ni envía audio a ningún servidor.
  */
+import { midiToNoteInfo } from '../wasm/engine';
 
 const VERDICTS = [
   { min: 95, title: '¡SE CAE EL ESTADIO!', subtitle: 'Directo al Luna Park. El jurado de pie.' },
@@ -17,20 +18,26 @@ export function getScoreVerdict(score) {
 }
 
 export function generateFictitiousScore() {
-  const energy = Math.floor(66 + Math.random() * 34);
-  const consistency = Math.floor(64 + Math.random() * 36);
-  const expressiveness = Math.floor(65 + Math.random() * 35);
-  const total = Math.min(100, Math.max(60, Math.round(energy * 0.4 + consistency * 0.35 + expressiveness * 0.25)));
+  const energy = Math.floor(68 + Math.random() * 31);
+  const consistency = Math.floor(66 + Math.random() * 33);
+  const pitchStability = Math.floor(65 + Math.random() * 34);
+  const maxCombo = Math.floor(2 + Math.random() * 3);
+  const total = Math.min(
+    100,
+    Math.max(60, Math.round(energy * 0.38 + consistency * 0.32 + pitchStability * 0.3))
+  );
   return {
     total,
     energy,
     consistency,
-    expressiveness,
+    pitchStability,
+    maxCombo,
     usedMic: false,
+    usedWasm: false,
   };
 }
 
-export async function startMicMonitor(onLevel) {
+export async function startWasmMicSession(engine, onMetrics) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('Tu navegador no soporta acceso al micrófono.');
   }
@@ -47,90 +54,140 @@ export async function startMicMonitor(onLevel) {
   const audioCtx = new AudioCtx();
   const source = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 1024;
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.72;
   source.connect(analyser);
 
-  const buffer = new Float32Array(analyser.fftSize);
+  const sampleRate = audioCtx.sampleRate;
+  const timeTemp = new Float32Array(1024);
+  const freqTemp = new Uint8Array(64);
+  engine?.resetAudio?.();
+
+  let stopped = false;
   let totalFrames = 0;
   let activeFrames = 0;
+  let pitchedFrames = 0;
+  let inTuneFrames = 0;
   let rmsSum = 0;
   let peakRms = 0;
-  const zcrSamples = [];
-  let stopped = false;
+  let streakFrames = 0;
+  let maxCombo = 1;
+  let livePoints = 0;
+  let lastComboTier = 1;
 
-  const timer = window.setInterval(() => {
-    if (stopped) return;
-    analyser.getFloatTimeDomainData(buffer);
+  const sampleFrame = () => {
+    if (stopped) return null;
 
-    let sumSq = 0;
-    let zeroCrossings = 0;
-    for (let i = 0; i < buffer.length; i += 1) {
-      const sample = buffer[i];
-      sumSq += sample * sample;
-      if (i > 0 && ((buffer[i - 1] >= 0 && sample < 0) || (buffer[i - 1] < 0 && sample >= 0))) {
-        zeroCrossings += 1;
-      }
+    analyser.getFloatTimeDomainData(timeTemp);
+    analyser.getByteFrequencyData(freqTemp);
+
+    let rms = 0;
+    let pitchHz = 0;
+    let confidence = 0;
+    let midi = 0;
+    let cents = 0;
+
+    if (engine) {
+      const wasmAudio = engine.getAudioBuffer();
+      wasmAudio.set(timeTemp, 0);
+      const wasmFreq = engine.getFreqBuffer();
+      wasmFreq.set(freqTemp, 0);
+
+      const out = engine.analyzeAudio(timeTemp.length, sampleRate);
+      rms = out[0];
+      const peak = out[1];
+      pitchHz = out[2];
+      confidence = out[3];
+      midi = out[4];
+      cents = out[5];
+      if (peak > peakRms) peakRms = peak;
     }
 
-    const rms = Math.sqrt(sumSq / buffer.length);
     totalFrames += 1;
     rmsSum += rms;
-    if (rms > peakRms) peakRms = rms;
 
-    // Umbral razonable para distinguir voz de ruido ambiente
-    if (rms > 0.022) {
+    const isVoice = rms > 0.02;
+    if (isVoice) {
       activeFrames += 1;
-      zcrSamples.push(zeroCrossings / buffer.length);
+      streakFrames += 1;
+    } else {
+      streakFrames = Math.max(0, streakFrames - 2);
     }
 
-    // Nivel normalizado 0..100 para el vúmetro visual
+    const comboTier =
+      streakFrames > 150 ? 4 : streakFrames > 85 ? 3 : streakFrames > 35 ? 2 : 1;
+    if (comboTier > maxCombo) maxCombo = comboTier;
+
+    const comboUp = comboTier > lastComboTier;
+    lastComboTier = comboTier;
+
+    if (pitchHz > 0 && confidence >= 0.6) {
+      pitchedFrames += 1;
+      if (Math.abs(cents) <= 32) {
+        inTuneFrames += 1;
+      }
+      livePoints += Math.round((2 + comboTier * 1.5) * (Math.abs(cents) <= 28 ? 1.4 : 1));
+    } else if (isVoice) {
+      livePoints += comboTier;
+    }
+
     const level = Math.min(100, Math.round(rms * 420));
-    onLevel?.(level);
-  }, 80);
+    const note = midiToNoteInfo(midi);
+
+    const frame = {
+      level,
+      rms,
+      pitchHz,
+      confidence,
+      midi,
+      cents,
+      note,
+      comboTier,
+      comboUp,
+      livePoints,
+      isVoice,
+    };
+
+    onMetrics?.(frame);
+    return frame;
+  };
 
   const stop = () => {
     if (stopped) return generateFictitiousScore();
     stopped = true;
-    window.clearInterval(timer);
     stream.getTracks().forEach((track) => track.stop());
     audioCtx.close().catch(() => {});
 
-    if (totalFrames < 10) {
+    if (totalFrames < 18) {
       return generateFictitiousScore();
     }
 
     const avgRms = rmsSum / totalFrames;
     const activeRatio = activeFrames / totalFrames;
+    const tuneRatio = pitchedFrames > 8 ? inTuneFrames / pitchedFrames : activeRatio * 0.72;
 
-    // Energía (0..100) basada en volumen promedio + pico
-    const energy = Math.min(100, Math.max(35, Math.round(45 + avgRms * 520 + peakRms * 65)));
-
-    // Constancia (0..100) basada en cuánto tiempo cantó
-    const consistency = Math.min(100, Math.max(35, Math.round(40 + activeRatio * 85)));
-
-    // Expresividad (0..100) basada en variación del tono/timbre (desvío de ZCR)
-    let expressiveness = 62;
-    if (zcrSamples.length >= 5) {
-      const mean = zcrSamples.reduce((acc, v) => acc + v, 0) / zcrSamples.length;
-      const variance =
-        zcrSamples.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / zcrSamples.length;
-      const std = Math.sqrt(variance);
-      expressiveness = Math.min(100, Math.max(50, Math.round(58 + std * 520)));
-    }
+    const energy = Math.min(100, Math.max(38, Math.round(46 + avgRms * 520 + peakRms * 55)));
+    const consistency = Math.min(100, Math.max(36, Math.round(42 + activeRatio * 88)));
+    const pitchStability = Math.min(
+      100,
+      Math.max(42, Math.round(50 + tuneRatio * 50 + (maxCombo - 1) * 3))
+    );
 
     const total = Math.min(
       100,
-      Math.max(45, Math.round(energy * 0.4 + consistency * 0.35 + expressiveness * 0.25))
+      Math.max(45, Math.round(energy * 0.36 + consistency * 0.32 + pitchStability * 0.32))
     );
 
     return {
       total,
       energy,
       consistency,
-      expressiveness,
+      pitchStability,
+      maxCombo,
       usedMic: true,
+      usedWasm: Boolean(engine?.isWasm),
     };
   };
 
-  return { stop };
+  return { sampleFrame, stop };
 }

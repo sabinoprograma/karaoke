@@ -184,7 +184,7 @@ export async function setSharedSearchCache(cacheKey, payload, ttlMs) {
   try {
     const ref = doc(db, 'artifacts', appId, 'public', 'data', 'searchCache', cacheKeyToDocId(cacheKey));
     await setDoc(ref, {
-      videos: payload.videos.slice(0, 20),
+      videos: payload.videos.slice(0, 40),
       nextPageToken: payload.nextPageToken || null,
       expiresAt: Date.now() + ttlMs,
       updatedAt: serverTimestamp(),

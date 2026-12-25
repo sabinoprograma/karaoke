@@ -23,7 +23,7 @@ import {
   Sparkles,
   Loader2,
 } from 'lucide-react';
-import { CATEGORIES } from '../data/categories';
+import { CATEGORIES, DUOS_QUERIES } from '../data/categories';
 import { readStorage, writeStorage } from '../utils/cache';
 import {
   generateFictitiousScore,
@@ -257,13 +257,34 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
     setLoadingDuos(true);
     setDuosError('');
     try {
-      const res = await searchKaraokeVideos({
-        query: DUOS_CATEGORY.query,
-        genreLabel: DUOS_CATEGORY.name,
-        isCategory: true,
-        useSharedCache: isFirebaseConfigured,
+      const results = await Promise.allSettled(
+        DUOS_QUERIES.map((q) =>
+          searchKaraokeVideos({
+            query: q,
+            maxResults: 35,
+            genreLabel: DUOS_CATEGORY.name,
+            isCategory: true,
+            useSharedCache: isFirebaseConfigured,
+          })
+        )
+      );
+
+      const merged = [];
+      let firstErr = '';
+      results.forEach((r) => {
+        if (r.status === 'fulfilled' && Array.isArray(r.value?.videos)) {
+          merged.push(...r.value.videos);
+        } else if (r.status === 'rejected' && !firstErr) {
+          firstErr = r.reason?.message || '';
+        }
       });
-      setDuosVideos(res.videos || []);
+
+      const unique = dedupeVideos(merged);
+      if (unique.length === 0 && firstErr) {
+        setDuosError(firstErr);
+      } else {
+        setDuosVideos(unique);
+      }
     } catch (err) {
       setDuosError(err.message || 'No se pudieron cargar temas de dúos.');
     } finally {

@@ -10,7 +10,7 @@ export const CATEGORIES = [
     id: 'duos',
     name: 'Dúos / Parejas',
     icon: 'users',
-    query: '"karaoke" dueto (pimpinela | miranda | sin bandera | jesse joy | camilo evaluna | ha ash | luck ra ke personajes)',
+    query: '"karaoke" (pimpinela | "colgando en tus manos" | "sin miedo a nada" | "la tortura" | "fotografia" | "no me ames" | "echame la culpa")',
     isCategory: true,
   },
   {
@@ -69,4 +69,12 @@ export const CATEGORIES = [
     query: '"karaoke" (luis miguel | cristian castro | sin bandera | ricardo arjona)',
     isCategory: true,
   },
+];
+
+// 3 búsquedas curadas de dúos/parejas (clásicos, pop/románticos y fiesta argentina)
+// Cada una se cachea 24 h en Firestore + localStorage.
+export const DUOS_QUERIES = [
+  '"karaoke" (pimpinela | "colgando en tus manos" | "sin miedo a nada" | "la tortura" | "fotografia" | "no me ames" | "echame la culpa")',
+  '"karaoke" (miranda | "sin bandera" | "jesse y joy" | "camilo evaluna" | "ha ash" | "luciano pereyra" | "bacilos")',
+  '"karaoke" ("ya no vuelvas" | "un finde" | "tqg" | "como si no importara" | "mienteme" | "pobre corazon" | "tu misterioso alguien" | dueto)',
 ];

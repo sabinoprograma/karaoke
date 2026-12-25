@@ -8,7 +8,7 @@ const KEY_POOL = (import.meta.env.VITE_YT_API_KEYS || import.meta.env.VITE_YT_AP
   .map((k) => k.trim())
   .filter((k) => k && k !== 'ADD_YT_API_KEY_HERE');
 
-const CACHE_VERSION = 'v4_';
+const CACHE_VERSION = 'v5_';
 const LOCAL_TTL_MS = 1000 * 60 * 60 * 2; // 2 horas local
 const SHARED_CATEGORY_TTL_MS = 1000 * 60 * 60 * 24; // 24 horas Firestore categorías
 const SHARED_SEARCH_TTL_MS = 1000 * 60 * 60 * 6; // 6 horas Firestore búsquedas
@@ -186,7 +186,7 @@ function buildFullQuery(rawQuery) {
 export async function searchKaraokeVideos({
   query,
   pageToken = null,
-  maxResults = 24,
+  maxResults = 35,
   genreLabel = '',
   isCategory = false,
   useSharedCache = true,

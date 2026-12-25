@@ -8,7 +8,7 @@ const KEY_POOL = (import.meta.env.VITE_YT_API_KEYS || import.meta.env.VITE_YT_AP
   .map((k) => k.trim())
   .filter((k) => k && k !== 'ADD_YT_API_KEY_HERE');
 
-const CACHE_VERSION = 'v3_';
+const CACHE_VERSION = 'v4_';
 const LOCAL_TTL_MS = 1000 * 60 * 60 * 2; // 2 horas local
 const SHARED_CATEGORY_TTL_MS = 1000 * 60 * 60 * 24; // 24 horas Firestore categorías
 const SHARED_SEARCH_TTL_MS = 1000 * 60 * 60 * 6; // 6 horas Firestore búsquedas
@@ -28,12 +28,41 @@ const ROTATABLE_REASONS = new Set([
 const JUNK_TITLE_RE =
   /\b(top\s*\d+|mejores\s*\d+|\d+\s*canciones|canciones\s+(actuales|f[aá]ciles|para|de)\s+karaoke|enganchad[oa]s?|megamix|non[\s-]?stop|recopilaci[oó]n|marat[oó]n|\d+\s*horas?|sin\s*parar|playlist|tutorial|c[oó]mo\s*cantar|tips\s+para|consejos|reacci[oó]n|compilation|mix\s+de|mix\s+\d{4})\b/i;
 
+// Debe decir explícitamente karaoke / letra / lyrics en el título o canal
+const KARAOKE_OR_LYRICS_RE =
+  /\b(karaoke|karaokê|con\s*letra|letra|lyrics?|sing[\s-]?along|pista\s*musical)\b/i;
+
+const STRICT_KARAOKE_RE = /\b(karaoke|karaokê|sing[\s-]?along)\b/i;
+
+// Videoclips oficiales o shows en vivo SIN karaoke ni letra
+const OFFICIAL_VIDEO_RE =
+  /\b(video\s*oficial|official\s*(music\s*)?video|videoclip\s*oficial|audio\s*oficial|official\s*audio)\b/i;
+
 // Estado en memoria para no re-golpear llaves agotadas/inválidas en la misma sesión
 const deadKeyIndexes = new Set();
 let nextKeyPointer = 0;
 
 export function isLikelyJunkKaraokeTitle(title) {
   return JUNK_TITLE_RE.test(title || '');
+}
+
+export function isVerifiedKaraokeVideo(video) {
+  if (!video) return false;
+  const title = video.title || '';
+  const channel = video.channelTitle || '';
+  const combined = `${title} ${channel}`;
+
+  if (JUNK_TITLE_RE.test(title)) return false;
+
+  const hasKaraokeOrLyrics = KARAOKE_OR_LYRICS_RE.test(combined);
+  if (!hasKaraokeOrLyrics) return false;
+
+  // Si es "Video Oficial" y no dice "karaoke" ni "letra/lyric", afuera
+  if (OFFICIAL_VIDEO_RE.test(title) && !STRICT_KARAOKE_RE.test(combined) && !/\b(letra|lyrics?)\b/i.test(title)) {
+    return false;
+  }
+
+  return true;
 }
 
 function parseIsoDurationToSeconds(iso) {
@@ -91,8 +120,20 @@ function mapItems(items, genreLabel) {
 }
 
 function filterCleanTitles(videos) {
-  const clean = videos.filter((v) => !isLikelyJunkKaraokeTitle(v.title));
-  return clean.length > 0 ? clean : videos;
+  // 1. Preferimos estrictamente videos que sean karaoke / con letra y no compilados
+  const verified = videos.filter(isVerifiedKaraokeVideo);
+  if (verified.length > 0) {
+    // Ordenamos primero los que explícitamente dicen "karaoke" en título/canal
+    return [...verified].sort((a, b) => {
+      const aKara = STRICT_KARAOKE_RE.test(`${a.title} ${a.channelTitle}`) ? 1 : 0;
+      const bKara = STRICT_KARAOKE_RE.test(`${b.title} ${b.channelTitle}`) ? 1 : 0;
+      return bKara - aKara;
+    });
+  }
+
+  // 2. Fallback mínimo si la búsqueda devolvió algo muy específico
+  const nonJunk = videos.filter((v) => !isLikelyJunkKaraokeTitle(v.title));
+  return nonJunk.length > 0 ? nonJunk : videos;
 }
 
 /**
@@ -133,7 +174,7 @@ async function enrichAndFilterByDuration(videos, apiKey) {
 
 function buildFullQuery(rawQuery) {
   const clean = rawQuery.trim();
-  return /\bkaraoke\b/i.test(clean) ? clean : `${clean} karaoke`;
+  return /\bkaraoke\b/i.test(clean) ? clean : `${clean} "karaoke"`;
 }
 
 /**

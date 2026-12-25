@@ -25,7 +25,7 @@ import {
   getScoreVerdict,
   startWasmMicSession,
 } from '../utils/micScorer';
-import { isLikelyJunkKaraokeTitle } from '../services/youtube';
+import { isVerifiedKaraokeVideo } from '../services/youtube';
 import { loadKaraokeWasmEngine } from '../wasm/engine';
 import {
   playComboUp,
@@ -143,8 +143,8 @@ export default function GameView({ videos, favorites, history, queue = [], onBac
         : dedupeVideos([...queue, ...videos, ...favorites, ...history]);
 
     if (poolSource === 'queue') return raw;
-    const clean = raw.filter((v) => !isLikelyJunkKaraokeTitle(v.title));
-    return clean.length > 0 ? clean : raw;
+    const verified = raw.filter(isVerifiedKaraokeVideo);
+    return verified.length > 0 ? verified : raw;
   }, [poolSource, queue, videos, favorites, history]);
 
   const totalTurns = players.length * rounds;

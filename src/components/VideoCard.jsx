@@ -30,6 +30,11 @@ export default function VideoCard({
             <Play className="w-6 h-6 text-white fill-current ml-0.5" />
           </div>
         </div>
+        {video.durationLabel && (
+          <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-md bg-black/80 text-white text-[10px] font-bold tracking-wide">
+            {video.durationLabel}
+          </span>
+        )}
       </button>
 
       <div className="p-4 flex flex-col gap-3">

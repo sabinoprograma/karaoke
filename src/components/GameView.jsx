@@ -22,6 +22,7 @@ import {
   getScoreVerdict,
   startMicMonitor,
 } from '../utils/micScorer';
+import { isLikelyJunkKaraokeTitle } from '../services/youtube';
 
 let ytApiPromise = null;
 
@@ -55,12 +56,12 @@ function dedupeVideos(list) {
   });
 }
 
-export default function GameView({ videos, favorites, history, onBack }) {
+export default function GameView({ videos, favorites, history, queue = [], onBack }) {
   const [phase, setPhase] = useState('setup'); // setup | roulette | singing | scoring | podium
   const [players, setPlayers] = useState(() => readStorage('gamePlayers', ['Jugador 1', 'Jugador 2']));
   const [newPlayer, setNewPlayer] = useState('');
   const [rounds, setRounds] = useState(2);
-  const [poolSource, setPoolSource] = useState('mix'); // mix | current | favorites | history
+  const [poolSource, setPoolSource] = useState(() => (queue.length >= 2 ? 'queue' : 'mix')); // queue | mix | current | favorites | history
   const [useMic, setUseMic] = useState(true);
 
   const [turnIndex, setTurnIndex] = useState(0);
@@ -86,11 +87,21 @@ export default function GameView({ videos, favorites, history, onBack }) {
   }, [players]);
 
   const songPool = useMemo(() => {
-    if (poolSource === 'current') return dedupeVideos(videos);
-    if (poolSource === 'favorites') return dedupeVideos(favorites);
-    if (poolSource === 'history') return dedupeVideos(history);
-    return dedupeVideos([...videos, ...favorites, ...history]);
-  }, [poolSource, videos, favorites, history]);
+    const raw =
+      poolSource === 'queue'
+        ? dedupeVideos(queue)
+        : poolSource === 'current'
+        ? dedupeVideos(videos)
+        : poolSource === 'favorites'
+        ? dedupeVideos(favorites)
+        : poolSource === 'history'
+        ? dedupeVideos(history)
+        : dedupeVideos([...queue, ...videos, ...favorites, ...history]);
+
+    if (poolSource === 'queue') return raw;
+    const clean = raw.filter((v) => !isLikelyJunkKaraokeTitle(v.title));
+    return clean.length > 0 ? clean : raw;
+  }, [poolSource, queue, videos, favorites, history]);
 
   const totalTurns = players.length * rounds;
   const currentPlayer = players[turnIndex % Math.max(players.length, 1)] || '';
@@ -449,7 +460,8 @@ export default function GameView({ videos, favorites, history, onBack }) {
                 onChange={(e) => setPoolSource(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl text-xs font-bold border bg-white border-slate-200 text-slate-800 dark:bg-zinc-950 dark:border-zinc-800 dark:text-zinc-100"
               >
-                <option value="mix">Mix (todos · {dedupeVideos([...videos, ...favorites, ...history]).length})</option>
+                <option value="mix">Mix (todos · {dedupeVideos([...queue, ...videos, ...favorites, ...history]).length})</option>
+                <option value="queue">Cola actual ({dedupeVideos(queue).length})</option>
                 <option value="current">En pantalla ({dedupeVideos(videos).length})</option>
                 <option value="favorites">Favoritos ({dedupeVideos(favorites).length})</option>
                 <option value="history">Historial ({dedupeVideos(history).length})</option>

@@ -561,6 +561,7 @@ export default function App() {
             videos={videos}
             favorites={favorites}
             history={history}
+            queue={queue}
             onBack={() => {
               setView('home');
               updateUrlVideoParam(null);

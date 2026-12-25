@@ -8,9 +8,13 @@ const KEY_POOL = (import.meta.env.VITE_YT_API_KEYS || import.meta.env.VITE_YT_AP
   .map((k) => k.trim())
   .filter((k) => k && k !== 'ADD_YT_API_KEY_HERE');
 
+const CACHE_VERSION = 'v3_';
 const LOCAL_TTL_MS = 1000 * 60 * 60 * 2; // 2 horas local
 const SHARED_CATEGORY_TTL_MS = 1000 * 60 * 60 * 24; // 24 horas Firestore categorías
 const SHARED_SEARCH_TTL_MS = 1000 * 60 * 60 * 6; // 6 horas Firestore búsquedas
+
+const MIN_SONG_SECONDS = 80; // 1:20 (filtra Shorts y clips)
+const MAX_SONG_SECONDS = 480; // 8:00 (filtra compilados y mixes)
 
 const ROTATABLE_REASONS = new Set([
   'quotaExceeded',
@@ -20,9 +24,34 @@ const ROTATABLE_REASONS = new Set([
   'userRateLimitExceeded',
 ]);
 
+// Filtra compilados, tops, mixes largos, tutoriales y reacciones
+const JUNK_TITLE_RE =
+  /\b(top\s*\d+|mejores\s*\d+|\d+\s*canciones|canciones\s+(actuales|f[aá]ciles|para|de)\s+karaoke|enganchad[oa]s?|megamix|non[\s-]?stop|recopilaci[oó]n|marat[oó]n|\d+\s*horas?|sin\s*parar|playlist|tutorial|c[oó]mo\s*cantar|tips\s+para|consejos|reacci[oó]n|compilation|mix\s+de|mix\s+\d{4})\b/i;
+
 // Estado en memoria para no re-golpear llaves agotadas/inválidas en la misma sesión
 const deadKeyIndexes = new Set();
 let nextKeyPointer = 0;
+
+export function isLikelyJunkKaraokeTitle(title) {
+  return JUNK_TITLE_RE.test(title || '');
+}
+
+function parseIsoDurationToSeconds(iso) {
+  if (!iso || typeof iso !== 'string') return null;
+  const match = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!match) return null;
+  const h = Number.parseInt(match[1] || '0', 10);
+  const m = Number.parseInt(match[2] || '0', 10);
+  const s = Number.parseInt(match[3] || '0', 10);
+  return h * 3600 + m * 60 + s;
+}
+
+function formatDuration(totalSeconds) {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '';
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
 
 export function getApiMode() {
   if (YT_PROXY_URL) {
@@ -61,13 +90,54 @@ function mapItems(items, genreLabel) {
     });
 }
 
+function filterCleanTitles(videos) {
+  const clean = videos.filter((v) => !isLikelyJunkKaraokeTitle(v.title));
+  return clean.length > 0 ? clean : videos;
+}
+
+/**
+ * Enriquecimiento de duración en 1 sola unidad de cuota (videos.list).
+ * Filtra Shorts (< 1:20) y compilados/mixes (> 8:00).
+ */
+async function enrichAndFilterByDuration(videos, apiKey) {
+  if (!apiKey || videos.length === 0) return videos;
+  try {
+    const ids = videos.map((v) => v.videoId).join(',');
+    const url = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(ids)}&key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url);
+    if (!res.ok) return videos;
+    const data = await res.json().catch(() => ({}));
+    const durationMap = new Map();
+    (data.items || []).forEach((item) => {
+      const secs = parseIsoDurationToSeconds(item?.contentDetails?.duration);
+      if (secs !== null) durationMap.set(item.id, secs);
+    });
+
+    const enriched = videos.map((v) => {
+      const secs = durationMap.get(v.videoId);
+      return secs !== undefined
+        ? { ...v, durationSeconds: secs, durationLabel: formatDuration(secs) }
+        : v;
+    });
+
+    const inRange = enriched.filter(
+      (v) =>
+        v.durationSeconds === undefined ||
+        (v.durationSeconds >= MIN_SONG_SECONDS && v.durationSeconds <= MAX_SONG_SECONDS)
+    );
+    return inRange.length > 0 ? inRange : enriched;
+  } catch {
+    return videos;
+  }
+}
+
 function buildFullQuery(rawQuery) {
   const clean = rawQuery.trim();
   return /\bkaraoke\b/i.test(clean) ? clean : `${clean} karaoke`;
 }
 
 /**
- * Busca videos en YouTube con 3 capas:
+ * Busca videos en YouTube con 3 capas + filtro de títulos y duración:
  * 1) Caché local (localStorage, 2 h)
  * 2) Caché compartida en Firestore (24 h categorías / 6 h búsquedas)
  * 3) Proxy serverless (VITE_YT_PROXY_URL) o pool rotativo de API keys (VITE_YT_API_KEYS)
@@ -75,13 +145,13 @@ function buildFullQuery(rawQuery) {
 export async function searchKaraokeVideos({
   query,
   pageToken = null,
-  maxResults = 12,
+  maxResults = 24,
   genreLabel = '',
   isCategory = false,
   useSharedCache = true,
 }) {
   const fullQuery = buildFullQuery(query);
-  const cacheKey = `${fullQuery.toLowerCase()}_${pageToken || 'first'}`;
+  const cacheKey = `${CACHE_VERSION}${fullQuery.toLowerCase()}_${pageToken || 'first'}`;
 
   // 1) Caché local (solo primera página)
   if (!pageToken) {
@@ -114,7 +184,7 @@ export async function searchKaraokeVideos({
       throw err;
     }
 
-    const videos = mapItems(data.items || [], genreLabel);
+    const videos = filterCleanTitles(mapItems(data.items || [], genreLabel));
     if (!pageToken && videos.length === 0) {
       throw new Error('No se encontraron resultados');
     }
@@ -157,9 +227,10 @@ export async function searchKaraokeVideos({
       const data = await res.json().catch(() => ({}));
 
       if (res.ok) {
-        // Avanzamos el puntero para balancear la carga (round-robin)
         nextKeyPointer = (idx + 1) % KEY_POOL.length;
-        const videos = mapItems(data.items || [], genreLabel);
+        const titleFiltered = filterCleanTitles(mapItems(data.items || [], genreLabel));
+        const videos = await enrichAndFilterByDuration(titleFiltered, apiKey);
+
         if (!pageToken && videos.length === 0) {
           throw new Error('No se encontraron resultados');
         }
@@ -190,13 +261,11 @@ export async function searchKaraokeVideos({
         continue;
       }
 
-      // Error no rotable (ej. bad request)
       const fatal = new Error(message);
       fatal.code = reason || 'API_ERROR';
       throw fatal;
     } catch (err) {
       if (err?.name === 'TypeError') {
-        // Fallo de red; no marcamos la llave como muerta
         throw new Error('Sin conexión o request bloqueada. Revisá tu red.');
       }
       throw err;
